@@ -1,0 +1,9 @@
+Nexusflow Notepad requirements
+==============================
+
+The canonical requirements specification is maintained in requirements.md:
+
+    requirements.md
+
+The Markdown document is the single source of truth so that requirements stay
+synchronized and render cleanly on GitHub.

@@ -1,0 +1,5 @@
+# MinGW-w64 build outputs
+*.exe
+*.res
+*.o
+*.obj
