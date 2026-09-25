@@ -5,17 +5,18 @@
 #include <commctrl.h>
 #include <commdlg.h>
 #include <richedit.h>
+#include <richole.h>
 #include <tom.h>
 #include <shellapi.h>
-#include <shlwapi.h>
 #include <gdiplus.h>
+
+#include "generated/version_info.h"
 
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
 #include <cwctype>
 #include <string>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -25,6 +26,7 @@ using std::vector;
 namespace {
 
 constexpr wchar_t kProduct[] = L"Nexusflow Notepad";
+constexpr wchar_t kVersion[] = NEXUSFLOW_VERSION_WTEXT;
 constexpr wchar_t kMainClass[] = L"NexusflowNotepadWindow";
 constexpr wchar_t kGutterClass[] = L"NexusflowNotepadGutter";
 constexpr wchar_t kStatusClass[] = L"NexusflowNotepadStatus";
@@ -33,7 +35,8 @@ constexpr IID kTextDocumentIid = {0x8CC497C0, 0xA1DF, 0x11CE,
 constexpr int kMinWidth = 700;
 constexpr int kMinHeight = 450;
 constexpr int kStatusHeight = 20;
-constexpr UINT_PTR kHighlightTimer = 1;
+constexpr UINT_PTR kFormatTimer = 1;
+constexpr COLORREF kEditorTextColor = RGB(220, 220, 220);
 constexpr UINT_PTR kNoticeTimer = 2;
 
 enum CommandId {
@@ -62,14 +65,11 @@ struct Document {
     int hScroll = 0;
 };
 
-struct Span { LONG begin; LONG end; COLORREF color; };
-
 HINSTANCE gInstance = nullptr;
 HWND gMain = nullptr, gTabs = nullptr, gEdit = nullptr, gGutter = nullptr;
 HWND gStatus = nullptr, gFindBar = nullptr, gFindText = nullptr;
-HWND gReplaceText = nullptr, gRename = nullptr, gKeepIndent = nullptr;
-HWND gWordWrap = nullptr;
-HMENU gRecentMenu = nullptr, gHelpMenu = nullptr;
+HWND gReplaceText = nullptr, gRename = nullptr;
+HMENU gRecentMenu = nullptr, gHelpMenu = nullptr, gOptionsMenu = nullptr;
 HFONT gUiFont = nullptr, gEditorFont = nullptr, gStatusFont = nullptr;
 HBRUSH gDarkBrush = nullptr, gFindBrush = nullptr;
 HICON gAppIcon = nullptr, gSmallIcon = nullptr;
@@ -79,6 +79,7 @@ vector<Document> gDocuments;
 vector<wstring> gRecent;
 int gActive = -1;
 bool gLoading = false, gFindReplaceMode = false;
+bool gWordWrap = true, gKeepIndent = false;
 bool gExiting = false;
 bool gMouseSelecting = false;
 bool gSuppressReturnChar = false;
@@ -95,8 +96,59 @@ bool gTabDragging = false;
 int gWheelRemainder = 0;
 POINT gDragStart{};
 POINT gDragPoint{};
-wstring gVersion = L"1.0.0";
 wstring gDataDir;
+
+// Keep rich-text mode for the current-line background, but accept only plain
+// text through RichEdit's shared paste/drop path (including keyboard shortcuts).
+class PlainTextCallback final : public IRichEditOleCallback {
+    LONG references_ = 1;
+public:
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** result) override {
+        if (!result) return E_POINTER;
+        *result = nullptr;
+        if (iid != IID_IUnknown && iid != IID_IRichEditOleCallback) return E_NOINTERFACE;
+        *result = static_cast<IRichEditOleCallback*>(this);
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&references_); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG remaining = InterlockedDecrement(&references_);
+        if (!remaining) delete this;
+        return remaining;
+    }
+    HRESULT STDMETHODCALLTYPE GetNewStorage(LPSTORAGE*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetInPlaceContext(LPOLEINPLACEFRAME*, LPOLEINPLACEUIWINDOW*,
+                                                LPOLEINPLACEFRAMEINFO) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE ShowContainerUI(BOOL) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE QueryInsertObject(LPCLSID, LPSTORAGE, LONG) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE DeleteObject(LPOLEOBJECT) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE QueryAcceptData(LPDATAOBJECT data, CLIPFORMAT* format,
+                                              DWORD, BOOL, HGLOBAL) override {
+        if (!data || !format) return E_POINTER;
+        for (CLIPFORMAT plain : {CF_UNICODETEXT, CF_TEXT, CF_OEMTEXT}) {
+            FORMATETC request{plain, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+            if (data->QueryGetData(&request) == S_OK) {
+                *format = plain;
+                return S_OK;
+            }
+        }
+        return DV_E_FORMATETC;
+    }
+    HRESULT STDMETHODCALLTYPE ContextSensitiveHelp(BOOL) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetClipboardData(CHARRANGE*, DWORD, LPDATAOBJECT*) override {
+        return E_NOTIMPL; // Use RichEdit's standard copy/cut implementation.
+    }
+    HRESULT STDMETHODCALLTYPE GetDragDropEffect(BOOL dragging, DWORD keys, LPDWORD effect) override {
+        if (!effect) return E_POINTER;
+        if (dragging) *effect = DROPEFFECT_COPY | DROPEFFECT_MOVE;
+        else *effect = (keys & MK_CONTROL) ? DROPEFFECT_COPY : DROPEFFECT_MOVE;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetContextMenu(WORD, LPOLEOBJECT, CHARRANGE*, HMENU*) override {
+        return E_NOTIMPL;
+    }
+};
 
 wstring Trim(wstring value) {
     while (!value.empty() && iswspace(value.front())) value.erase(value.begin());
@@ -283,7 +335,7 @@ void Notice(const wstring& text) {
 }
 
 void UpdateStatus();
-void ApplyHighlighting();
+void ApplyEditorFormatting();
 void SelectDocument(int index);
 bool CloseDocument(int index);
 void NewDocument();
@@ -503,7 +555,7 @@ bool SaveDocument(int index, bool saveAs) {
     }
     doc.path = FullPath(path); doc.name = BaseName(doc.path); doc.modified = false;
     if (index == gActive) SendMessageW(gEdit, EM_SETMODIFY, FALSE, 0);
-    RefreshTab(index); UpdateTitle(); UpdateStatus(); ApplyHighlighting();
+    RefreshTab(index); UpdateTitle(); UpdateStatus(); ApplyEditorFormatting();
     AddRecent(doc.path);
     Notice(L"Saved to " + doc.path);
     return true;
@@ -547,120 +599,32 @@ void SelectDocument(int index) {
     SetScrollPos(gEdit, SB_HORZ, doc.hScroll, TRUE);
     SendMessageW(gEdit, WM_HSCROLL, MAKEWPARAM(SB_THUMBPOSITION, doc.hScroll), 0);
     gLoading = false;
-    ApplyHighlighting(); UpdateTitle(); UpdateStatus();
+    ApplyEditorFormatting(); UpdateTitle(); UpdateStatus();
     InvalidateRect(gGutter, nullptr, TRUE);
     SetFocus(gEdit);
 }
 
-void SetFormat(LONG begin, LONG end, COLORREF color, bool background = false, bool bold = false) {
-    if (end <= begin) return;
-    CHARRANGE range{begin, end};
-    SendMessageW(gEdit, EM_EXSETSEL, 0, reinterpret_cast<LPARAM>(&range));
-    CHARFORMAT2W format{}; format.cbSize = sizeof(format);
-    format.dwMask = background ? CFM_BACKCOLOR : CFM_COLOR;
-    if (background) format.crBackColor = color; else format.crTextColor = color;
-    if (bold) { format.dwMask |= CFM_BOLD; format.dwEffects = CFE_BOLD; }
-    SendMessageW(gEdit, EM_SETCHARFORMAT, SCF_SELECTION, reinterpret_cast<LPARAM>(&format));
+// TOM ranges format text without moving RichEdit's live selection. Restoring
+// only EM_EXGETSEL's sorted endpoints loses the active end and Shift anchor.
+void FormatRange(ITextDocument* document, LONG begin, LONG end, bool currentLine) {
+    ITextRange* range = nullptr;
+    if (FAILED(document->Range(begin, end, &range))) return;
+    ITextFont* font = nullptr;
+    if (SUCCEEDED(range->GetFont(&font))) {
+        font->SetBackColor(currentLine ? RGB(40, 40, 40) : RGB(30, 30, 30));
+        if (!currentLine) {
+            font->SetForeColor(kEditorTextColor);
+            font->SetBold(tomFalse);
+        }
+        font->Release();
+    }
+    range->Release();
 }
 
-bool IsWord(wchar_t c) { return iswalnum(c) || c == L'_'; }
-
-void AddWordSpans(const wstring& text, const std::unordered_set<wstring>& words,
-                  COLORREF color, vector<Span>& spans) {
-    for (size_t i = 0; i < text.size();) {
-        if (!iswalpha(text[i]) && text[i] != L'_') { ++i; continue; }
-        size_t end = i + 1; while (end < text.size() && IsWord(text[end])) ++end;
-        wstring word = text.substr(i, end - i);
-        std::transform(word.begin(), word.end(), word.begin(), towlower);
-        if (words.count(word)) spans.push_back({static_cast<LONG>(i), static_cast<LONG>(end), color});
-        i = end;
-    }
-}
-
-vector<Span> HighlightSpans(const wstring& text, const wstring& type) {
-    if (type == L"Plain Text") return {};
-    const COLORREF blue = RGB(86, 156, 214), purple = RGB(197, 134, 192);
-    const COLORREF green = RGB(106, 153, 85), orange = RGB(206, 145, 120);
-    const COLORREF cyan = RGB(78, 201, 176);
-    const COLORREF number = RGB(181, 206, 168);
-    vector<Span> spans;
-    vector<bool> used(text.size(), false);
-    auto add = [&](size_t a, size_t b, COLORREF color) {
-        if (b <= a) return;
-        for (size_t n = a; n < b && n < used.size(); ++n) used[n] = true;
-        spans.push_back({static_cast<LONG>(a), static_cast<LONG>(b), color});
-    };
-    if (type == L"Markdown") {
-        for (size_t p = 0; p < text.size();) {
-            size_t e = text.find(L'\n', p); if (e == wstring::npos) e = text.size();
-            size_t q = p; while (q < e && (text[q] == L' ' || text[q] == L'\t')) ++q;
-            if (q < e && text[q] == L'#') add(q, e, blue);
-            else if (q + 1 < e && (text[q] == L'-' || text[q] == L'*' || text[q] == L'+') && text[q + 1] == L' ') add(q, q + 1, cyan);
-            p = e + (e < text.size());
-        }
-        for (size_t i = 0; i < text.size(); ++i) {
-            if (text[i] == L'`') { size_t e = text.find(L'`', i + 1); if (e != wstring::npos) { add(i, e + 1, orange); i = e; } }
-            else if (text[i] == L'*' || text[i] == L'_') { size_t e = text.find(text[i], i + 1); if (e != wstring::npos) { add(i, e + 1, purple); i = e; } }
-        }
-        return spans;
-    }
-    if (type == L"HTML") {
-        for (size_t i = 0; i < text.size(); ++i) if (text[i] == L'<') {
-            size_t e = text.find(L'>', i + 1); if (e != wstring::npos) { add(i, e + 1, blue); i = e; }
-        }
-    }
-    bool hashComment = type == L"Python" || type == L"YAML";
-    bool sqlComment = type == L"SQL";
-    for (size_t i = 0; i < text.size();) {
-        if ((hashComment && text[i] == L'#') || (sqlComment && i + 1 < text.size() && text[i] == L'-' && text[i + 1] == L'-') ||
-            ((!hashComment && !sqlComment) && i + 1 < text.size() && text[i] == L'/' && text[i + 1] == L'/')) {
-            size_t e = text.find(L'\n', i); if (e == wstring::npos) e = text.size(); add(i, e, green); i = e; continue;
-        }
-        if (i + 1 < text.size() && text[i] == L'/' && text[i + 1] == L'*') {
-            size_t e = text.find(L"*/", i + 2); e = e == wstring::npos ? text.size() : e + 2; add(i, e, green); i = e; continue;
-        }
-        if (text[i] == L'\'' || text[i] == L'"' || text[i] == L'`') {
-            wchar_t quote = text[i]; size_t e = i + 1;
-            while (e < text.size()) { if (text[e] == L'\\') { e += 2; continue; } if (text[e++] == quote) break; }
-            add(i, std::min(e, text.size()), orange); i = e; continue;
-        }
-        ++i;
-    }
-    for (size_t i = 0; i < text.size();) {
-        if (!used[i] && iswdigit(text[i]) && (i == 0 || !IsWord(text[i - 1]))) {
-            size_t e = i + 1; while (e < text.size() && (iswdigit(text[e]) || text[e] == L'.' || towlower(text[e]) == L'x' || (towlower(text[e]) >= L'a' && towlower(text[e]) <= L'f'))) ++e;
-            add(i, e, number); i = e;
-        } else ++i;
-    }
-    std::unordered_set<wstring> words;
-    if (type == L"Python") words = {L"and",L"as",L"assert",L"async",L"await",L"break",L"class",L"continue",L"def",L"del",L"elif",L"else",L"except",L"false",L"finally",L"for",L"from",L"global",L"if",L"import",L"in",L"is",L"lambda",L"none",L"not",L"or",L"pass",L"raise",L"return",L"true",L"try",L"while",L"with",L"yield",L"print",L"len",L"range"};
-    else if (type == L"JavaScript" || type == L"TypeScript") words = {L"break",L"case",L"catch",L"class",L"const",L"continue",L"debugger",L"default",L"delete",L"do",L"else",L"export",L"extends",L"false",L"finally",L"for",L"function",L"if",L"import",L"in",L"instanceof",L"interface",L"let",L"new",L"null",L"return",L"static",L"super",L"switch",L"this",L"throw",L"true",L"try",L"typeof",L"undefined",L"var",L"void",L"while",L"async",L"await",L"type",L"enum"};
-    else if (type == L"SQL") words = {L"select",L"from",L"where",L"join",L"inner",L"left",L"right",L"on",L"group",L"order",L"by",L"having",L"insert",L"into",L"update",L"delete",L"create",L"alter",L"drop",L"table",L"view",L"as",L"and",L"or",L"not",L"null",L"values",L"set",L"distinct",L"limit",L"case",L"when",L"then",L"else",L"end"};
-    else if (type == L"JSON") words = {L"true",L"false",L"null"};
-    else if (type == L"CSS") words = {L"important",L"inherit",L"initial",L"unset",L"none",L"auto"};
-    if (!words.empty()) {
-        vector<Span> wordSpans; AddWordSpans(text, words, purple, wordSpans);
-        for (const auto& span : wordSpans) {
-            bool overlap = false; for (LONG p = span.begin; p < span.end; ++p) if (used[p]) { overlap = true; break; }
-            if (!overlap) add(span.begin, span.end, purple);
-        }
-    }
-    if (type == L"JSON" || type == L"YAML" || type == L"CSS") {
-        for (size_t p = 0; p < text.size();) {
-            size_t colon = text.find(L':', p); if (colon == wstring::npos) break;
-            size_t line = text.find_last_of(L"\r\n{,", colon);
-            size_t begin = line == wstring::npos ? 0 : line + 1;
-            while (begin < colon && iswspace(text[begin])) ++begin;
-            if (begin < colon) add(begin, colon, cyan);
-            p = colon + 1;
-        }
-    }
-    return spans;
-}
-
-void ApplyHighlighting() {
+void ApplyEditorFormatting() {
     if (!gEdit || gActive < 0 || gLoading || gMouseSelecting || GetCapture() == gEdit) return;
-    wstring text = GetEditText();
+    // Formatting ranges use RichEdit offsets, so CR must not expand to CRLF.
+    wstring text = GetPositionAlignedEditText();
     CHARRANGE selection{}; SendMessageW(gEdit, EM_EXGETSEL, 0, reinterpret_cast<LPARAM>(&selection));
     POINT scrollPosition{};
     SendMessageW(gEdit, EM_GETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&scrollPosition));
@@ -673,24 +637,29 @@ void ApplyHighlighting() {
         richEdit->QueryInterface(kTextDocumentIid, reinterpret_cast<void**>(&textDocument));
         richEdit->Release();
     }
+    if (!textDocument) return;
     LONG undoState = 0;
-    if (textDocument) textDocument->Undo(tomSuspend, &undoState);
+    textDocument->Undo(tomSuspend, &undoState);
     gLoading = true; SendMessageW(gEdit, WM_SETREDRAW, FALSE, 0); SendMessageW(gEdit, EM_SETEVENTMASK, 0, 0);
-    CHARRANGE all{0, -1}; SendMessageW(gEdit, EM_EXSETSEL, 0, reinterpret_cast<LPARAM>(&all));
     CHARFORMAT2W base{}; base.cbSize = sizeof(base); base.dwMask = CFM_COLOR | CFM_BACKCOLOR | CFM_BOLD;
-    base.crTextColor = RGB(220, 220, 220); base.crBackColor = RGB(30, 30, 30); base.dwEffects = 0;
-    SendMessageW(gEdit, EM_SETCHARFORMAT, SCF_SELECTION, reinterpret_cast<LPARAM>(&base));
+    base.crTextColor = kEditorTextColor; base.crBackColor = RGB(30, 30, 30); base.dwEffects = 0;
+    SendMessageW(gEdit, EM_SETCHARFORMAT, SCF_DEFAULT, reinterpret_cast<LPARAM>(&base));
+    FormatRange(textDocument, 0, static_cast<LONG>(text.size()) + 1, false);
     LONG cursor = selection.cpMin;
     LONG line = static_cast<LONG>(SendMessageW(gEdit, EM_LINEFROMCHAR, cursor, 0));
     LONG lineStart = static_cast<LONG>(SendMessageW(gEdit, EM_LINEINDEX, line, 0));
     LONG nextStart = static_cast<LONG>(SendMessageW(gEdit, EM_LINEINDEX, line + 1, 0));
-    if (lineStart >= 0) SetFormat(lineStart, nextStart < 0 ? static_cast<LONG>(text.size()) : nextStart, RGB(40, 40, 40), true);
-    for (const auto& span : HighlightSpans(text, FileType(gDocuments[gActive]))) SetFormat(span.begin, span.end, span.color);
-    SendMessageW(gEdit, EM_EXSETSEL, 0, reinterpret_cast<LPARAM>(&selection));
+    if (lineStart >= 0)
+        FormatRange(textDocument, lineStart, nextStart < 0 ? static_cast<LONG>(text.size()) : nextStart, true);
+    // Every document uses the same white foreground, including newly typed text.
+    // File type is status information only; it must never change text colors.
+    if (selection.cpMin == selection.cpMax)
+        SendMessageW(gEdit, EM_SETCHARFORMAT, SCF_SELECTION, reinterpret_cast<LPARAM>(&base));
     SendMessageW(gEdit, EM_SETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&scrollPosition));
     SendMessageW(gEdit, EM_SETMODIFY, modified, 0); SendMessageW(gEdit, EM_SETEVENTMASK, 0, eventMask);
     SendMessageW(gEdit, WM_SETREDRAW, TRUE, 0); InvalidateRect(gEdit, nullptr, FALSE);
-    if (textDocument) { textDocument->Undo(tomResume, &undoState); textDocument->Release(); }
+    textDocument->Undo(tomResume, &undoState);
+    textDocument->Release();
     gLoading = false;
 }
 
@@ -709,6 +678,9 @@ void UpdateStatus() {
 }
 
 void SetWordWrap(bool enabled) {
+    gWordWrap = enabled;
+    if (gOptionsMenu)
+        CheckMenuItem(gOptionsMenu, ID_WORD_WRAP, MF_BYCOMMAND | (enabled ? MF_CHECKED : MF_UNCHECKED));
     if (!gEdit) return;
     DWORD options = static_cast<DWORD>(SendMessageW(gEdit, EM_GETOPTIONS, 0, 0));
     if (enabled) options &= ~ECO_AUTOHSCROLL;
@@ -835,7 +807,7 @@ bool ContinueList() {
 }
 
 bool InsertIndentedLine() {
-    if (SendMessageW(gKeepIndent, BM_GETCHECK, 0, 0) != BST_CHECKED) return false;
+    if (!gKeepIndent) return false;
     CHARRANGE sel{};
     SendMessageW(gEdit, EM_EXGETSEL, 0, reinterpret_cast<LPARAM>(&sel));
     LONG line = static_cast<LONG>(SendMessageW(gEdit, EM_LINEFROMCHAR, sel.cpMin, 0));
@@ -862,25 +834,10 @@ bool HandleReturn() {
 LRESULT CALLBACK EditSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
                               UINT_PTR, DWORD_PTR) {
     if (msg == WM_LBUTTONDOWN) {
-        if (GetKeyState(VK_SHIFT) & 0x8000) {
-            CHARRANGE current{};
-            SendMessageW(hwnd, EM_EXGETSEL, 0, reinterpret_cast<LPARAM>(&current));
-            if (current.cpMin == current.cpMax) {
-                POINTL point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-                LONG clicked = static_cast<LONG>(SendMessageW(
-                    hwnd, EM_CHARFROMPOS, 0, reinterpret_cast<LPARAM>(&point)));
-                LONG anchor = current.cpMin;
-                CHARRANGE selected{std::min(anchor, clicked), std::max(anchor, clicked)};
-                KillTimer(gMain, kHighlightTimer);
-                SetFocus(hwnd);
-                SendMessageW(hwnd, EM_EXSETSEL, 0, reinterpret_cast<LPARAM>(&selected));
-                SendMessageW(hwnd, EM_SCROLLCARET, 0, 0);
-                UpdateStatus(); InvalidateRect(gGutter, nullptr, FALSE);
-                return 0;
-            }
-        }
+        // Let RichEdit maintain the anchor and active end for clicks,
+        // Shift+clicks, and drags in either direction.
         gMouseSelecting = true;
-        KillTimer(gMain, kHighlightTimer);
+        KillTimer(gMain, kFormatTimer);
     }
     if (msg == WM_KEYDOWN) {
         if (wParam == VK_ESCAPE && IsWindowVisible(gFindBar)) { HideFindBar(); return 0; }
@@ -920,7 +877,7 @@ LRESULT CALLBACK EditSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
     }
     if (msg == WM_KEYUP || msg == WM_LBUTTONUP) {
         InvalidateRect(gGutter, nullptr, FALSE); UpdateStatus();
-        if (msg == WM_KEYUP || msg == WM_LBUTTONUP) { KillTimer(gMain, kHighlightTimer); SetTimer(gMain, kHighlightTimer, 80, nullptr); }
+        if (msg == WM_KEYUP || msg == WM_LBUTTONUP) { KillTimer(gMain, kFormatTimer); SetTimer(gMain, kFormatTimer, 80, nullptr); }
     }
     return result;
 }
@@ -1037,7 +994,7 @@ LRESULT CALLBACK RenameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (!name.empty()) {
                 gDocuments[index].name = name;
                 RefreshTab(index);
-                if (index == gActive) { UpdateTitle(); UpdateStatus(); ApplyHighlighting(); }
+                if (index == gActive) { UpdateTitle(); UpdateStatus(); ApplyEditorFormatting(); }
             }
         }
         gRename = nullptr;
@@ -1355,16 +1312,6 @@ void ShowGoToLine() {
     }
 }
 
-void LoadVersion() {
-    wchar_t exe[MAX_PATH]{}; GetModuleFileNameW(nullptr, exe, MAX_PATH); PathRemoveFileSpecW(exe);
-    wstring path = wstring(exe) + L"\\version.txt";
-    vector<uint8_t> data; wstring ignored;
-    if (ReadWholeFile(path, data, ignored)) {
-        wstring value = Trim(Utf8ToWide(reinterpret_cast<const char*>(data.data()), static_cast<int>(data.size()), false));
-        if (!value.empty()) gVersion = value;
-    }
-}
-
 void WriteU32(vector<uint8_t>& out, uint32_t value) { for (int i=0;i<4;++i) out.push_back(static_cast<uint8_t>(value >> (i*8))); }
 void WriteI32(vector<uint8_t>& out, int32_t value) { WriteU32(out, static_cast<uint32_t>(value)); }
 void WriteString(vector<uint8_t>& out, const wstring& value) {
@@ -1429,16 +1376,19 @@ HICON CreateProductIcon() {
 
 void CreateMenus() {
     HMENU bar=CreateMenu(), file=CreatePopupMenu(), edit=CreatePopupMenu(); gRecentMenu=CreatePopupMenu(); gHelpMenu=CreatePopupMenu();
+    gOptionsMenu=CreatePopupMenu();
     AppendMenuW(file,MF_STRING,ID_FILE_NEW,L"&New\tCtrl+N"); AppendMenuW(file,MF_STRING,ID_FILE_OPEN,L"&Open...\tCtrl+O"); AppendMenuW(file,MF_POPUP,reinterpret_cast<UINT_PTR>(gRecentMenu),L"Open &Recent");
     AppendMenuW(file,MF_SEPARATOR,0,nullptr); AppendMenuW(file,MF_STRING,ID_FILE_SAVE,L"&Save\tCtrl+S"); AppendMenuW(file,MF_STRING,ID_FILE_SAVE_AS,L"Save &As...\tCtrl+Shift+S");
     AppendMenuW(file,MF_SEPARATOR,0,nullptr); AppendMenuW(file,MF_STRING,ID_FILE_CLOSE,L"&Close Tab\tCtrl+W"); AppendMenuW(file,MF_STRING,ID_FILE_EXIT,L"E&xit\tAlt+F4");
     AppendMenuW(edit,MF_STRING,ID_EDIT_UNDO,L"&Undo\tCtrl+Z"); AppendMenuW(edit,MF_STRING,ID_EDIT_REDO,L"&Redo\tCtrl+Y"); AppendMenuW(edit,MF_SEPARATOR,0,nullptr);
     AppendMenuW(edit,MF_STRING,ID_EDIT_CUT,L"Cu&t\tCtrl+X"); AppendMenuW(edit,MF_STRING,ID_EDIT_COPY,L"&Copy\tCtrl+C"); AppendMenuW(edit,MF_STRING,ID_EDIT_PASTE,L"&Paste\tCtrl+V"); AppendMenuW(edit,MF_STRING,ID_EDIT_SELECT_ALL,L"Select &All\tCtrl+A");
     AppendMenuW(edit,MF_SEPARATOR,0,nullptr); AppendMenuW(edit,MF_STRING,ID_EDIT_FIND,L"&Find\tCtrl+F"); AppendMenuW(edit,MF_STRING,ID_EDIT_REPLACE,L"&Replace\tCtrl+H"); AppendMenuW(edit,MF_STRING,ID_EDIT_GOTO,L"&Go to Line...\tCtrl+G");
+    AppendMenuW(gOptionsMenu,MF_STRING | (gWordWrap ? MF_CHECKED : MF_UNCHECKED),ID_WORD_WRAP,L"&Word wrap");
+    AppendMenuW(gOptionsMenu,MF_STRING | (gKeepIndent ? MF_CHECKED : MF_UNCHECKED),ID_KEEP_INDENT,L"&Keep indent on Enter");
     AppendMenuW(gHelpMenu,MF_STRING,ID_HELP_SHORTCUTS,L"&Keyboard Shortcuts\tF1");
     AppendMenuW(gHelpMenu,MF_SEPARATOR,0,nullptr);
     AppendMenuW(gHelpMenu,MF_STRING,ID_HELP_ABOUT,L"&About");
-    AppendMenuW(bar,MF_POPUP,reinterpret_cast<UINT_PTR>(file),L"&File"); AppendMenuW(bar,MF_POPUP,reinterpret_cast<UINT_PTR>(edit),L"&Edit"); AppendMenuW(bar,MF_POPUP,reinterpret_cast<UINT_PTR>(gHelpMenu),L"&Help");
+    AppendMenuW(bar,MF_POPUP,reinterpret_cast<UINT_PTR>(file),L"&File"); AppendMenuW(bar,MF_POPUP,reinterpret_cast<UINT_PTR>(edit),L"&Edit"); AppendMenuW(bar,MF_POPUP,reinterpret_cast<UINT_PTR>(gOptionsMenu),L"&Options"); AppendMenuW(bar,MF_POPUP,reinterpret_cast<UINT_PTR>(gHelpMenu),L"&Help");
     SetMenu(gMain,bar); RebuildRecentMenu();
 }
 
@@ -1466,9 +1416,7 @@ void Layout() {
     int lineCount = gEdit ? static_cast<int>(LogicalLineStarts(GetPositionAlignedEditText()).size()) : 1;
     int digits = 1; for (int n = lineCount; n >= 10; n /= 10) ++digits;
     int tabH=25, findH=IsWindowVisible(gFindBar)?38:0, gutterW=50 + std::max(0, digits - 3) * 8;
-    constexpr int wrapOptionW = 100;
-    constexpr int indentOptionW = 160;
-    int tabAreaRight = std::max(32L, rc.right - wrapOptionW - indentOptionW);
+    int tabAreaRight = std::max(32L, rc.right);
     int tabCount = TabCtrl_GetItemCount(gTabs);
     int desiredTabWidth = tabCount * 160 + 4;
     bool tabsFit = desiredTabWidth + 32 <= tabAreaRight;
@@ -1479,9 +1427,6 @@ void Layout() {
     gNewTabRect = {plusX, 1, plusX + 28, tabH - 1};
     InvalidateRect(gMain, &oldPlus, TRUE);
     InvalidateRect(gMain, &gNewTabRect, TRUE);
-    MoveWindow(gWordWrap, tabAreaRight + 5, 2, wrapOptionW - 8, tabH - 4, TRUE);
-    MoveWindow(gKeepIndent, tabAreaRight + wrapOptionW + 5, 2,
-               indentOptionW - 8, tabH - 4, TRUE);
     MoveWindow(gFindBar,0,tabH,rc.right,findH,TRUE);
     if(findH){int y=6,h=25,x=8;MoveWindow(gFindText,x,y,140,h,TRUE);x+=148;MoveWindow(GetDlgItem(gFindBar,ID_FIND_PREV),x,y,60,h,TRUE);x+=64;MoveWindow(GetDlgItem(gFindBar,ID_FIND_NEXT),x,y,55,h,TRUE);x+=59;
         if(gFindReplaceMode){MoveWindow(gReplaceText,x,y,130,h,TRUE);x+=134;MoveWindow(GetDlgItem(gFindBar,ID_REPLACE_ONE),x,y,65,h,TRUE);x+=69;MoveWindow(GetDlgItem(gFindBar,ID_REPLACE_ALL),x,y,75,h,TRUE);x+=79;}MoveWindow(GetDlgItem(gFindBar,ID_FIND_CLOSE),rc.right-38,y,28,h,TRUE);}
@@ -1504,18 +1449,16 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         gTabs=CreateWindowExW(0,WC_TABCONTROLW,L"",WS_CHILD|WS_VISIBLE|TCS_OWNERDRAWFIXED|TCS_FIXEDWIDTH|TCS_SINGLELINE,0,0,0,0,hwnd,nullptr,gInstance,nullptr);
         SendMessageW(gTabs,WM_SETFONT,reinterpret_cast<WPARAM>(gUiFont),TRUE);SendMessageW(gTabs,TCM_SETITEMSIZE,0,MAKELPARAM(160,25));
         gTabOriginal=reinterpret_cast<WNDPROC>(SetWindowLongPtrW(gTabs,GWLP_WNDPROC,reinterpret_cast<LONG_PTR>(TabSubclass)));
-        gWordWrap=CreateWindowW(L"BUTTON",L"Word wrap",WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_AUTOCHECKBOX,0,0,0,0,hwnd,reinterpret_cast<HMENU>(ID_WORD_WRAP),gInstance,nullptr);
-        SendMessageW(gWordWrap,WM_SETFONT,reinterpret_cast<WPARAM>(gUiFont),TRUE);
-        SendMessageW(gWordWrap,BM_SETCHECK,BST_CHECKED,0);
-        gKeepIndent=CreateWindowW(L"BUTTON",L"Keep indent on Enter",WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_AUTOCHECKBOX,0,0,0,0,hwnd,reinterpret_cast<HMENU>(ID_KEEP_INDENT),gInstance,nullptr);
-        SendMessageW(gKeepIndent,WM_SETFONT,reinterpret_cast<WPARAM>(gUiFont),TRUE);
         gGutter=CreateWindowW(kGutterClass,L"",WS_CHILD|WS_VISIBLE,0,0,0,0,hwnd,nullptr,gInstance,nullptr);
         gEdit=CreateWindowExW(0,MSFTEDIT_CLASS,L"",WS_CHILD|WS_VISIBLE|WS_VSCROLL|ES_MULTILINE|ES_WANTRETURN|ES_NOHIDESEL|ES_AUTOVSCROLL,0,0,0,0,hwnd,reinterpret_cast<HMENU>(500),gInstance,nullptr);
+        auto* plainTextCallback = new PlainTextCallback;
+        SendMessageW(gEdit, EM_SETOLECALLBACK, 0, reinterpret_cast<LPARAM>(plainTextCallback));
+        plainTextCallback->Release();
         SendMessageW(gEdit,WM_SETFONT,reinterpret_cast<WPARAM>(gEditorFont),TRUE);SendMessageW(gEdit,EM_SETBKGNDCOLOR,0,RGB(30,30,30));SendMessageW(gEdit,EM_SETLIMITTEXT,0x7FFFFFFE,0);
         int tabStop=16;
         SendMessageW(gEdit,EM_SETEVENTMASK,0,ENM_CHANGE|ENM_SELCHANGE|ENM_SCROLL);
         SendMessageW(gEdit,EM_SETTABSTOPS,1,reinterpret_cast<LPARAM>(&tabStop));
-        SetWordWrap(true);
+        SetWordWrap(gWordWrap);
         SetWindowSubclass(gEdit,EditSubclass,1,0);
         gStatus=CreateWindowW(kStatusClass,L"Ready",WS_CHILD|WS_VISIBLE,0,0,0,0,hwnd,nullptr,gInstance,nullptr);SendMessageW(gStatus,WM_SETFONT,reinterpret_cast<WPARAM>(gStatusFont),TRUE);
         CreateFindBar();CreateMenus();DragAcceptFiles(hwnd,TRUE);RefreshAllTabs();SelectDocument(gActive);Layout();return 0;}
@@ -1545,21 +1488,21 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DRAWITEM:
         if(reinterpret_cast<DRAWITEMSTRUCT*>(lp)->hwndItem==gTabs){DrawTab(reinterpret_cast<DRAWITEMSTRUCT*>(lp));return TRUE;}
         break;
-    case WM_NOTIFY: {auto* h=reinterpret_cast<NMHDR*>(lp);if(h->hwndFrom==gEdit){if(h->code==EN_SELCHANGE){UpdateStatus();InvalidateRect(gGutter,nullptr,TRUE);if(!gMouseSelecting){KillTimer(hwnd,kHighlightTimer);SetTimer(hwnd,kHighlightTimer,90,nullptr);}} }break;}
+    case WM_NOTIFY: {auto* h=reinterpret_cast<NMHDR*>(lp);if(h->hwndFrom==gEdit){if(h->code==EN_SELCHANGE){UpdateStatus();InvalidateRect(gGutter,nullptr,TRUE);if(!gMouseSelecting){KillTimer(hwnd,kFormatTimer);SetTimer(hwnd,kFormatTimer,90,nullptr);}} }break;}
     case WM_COMMAND: {
         int id=LOWORD(wp);
-        if(HIWORD(wp)==EN_CHANGE && reinterpret_cast<HWND>(lp)==gEdit && !gLoading){Document& d=gDocuments[gActive];d.text=GetEditText();d.modified=true;RefreshTab(gActive);UpdateTitle();UpdateStatus();KillTimer(hwnd,kHighlightTimer);SetTimer(hwnd,kHighlightTimer,280,nullptr);Layout();InvalidateRect(gGutter,nullptr,TRUE);return 0;}
-        if(id==ID_KEEP_INDENT&&HIWORD(wp)==BN_CLICKED){SetFocus(gEdit);return 0;}
-        if(id==ID_WORD_WRAP&&HIWORD(wp)==BN_CLICKED){bool enabled=SendMessageW(gWordWrap,BM_GETCHECK,0,0)==BST_CHECKED;SetFocus(gEdit);SetWordWrap(enabled);return 0;}
+        if(HIWORD(wp)==EN_CHANGE && reinterpret_cast<HWND>(lp)==gEdit && !gLoading){Document& d=gDocuments[gActive];d.text=GetEditText();d.modified=true;RefreshTab(gActive);UpdateTitle();UpdateStatus();KillTimer(hwnd,kFormatTimer);SetTimer(hwnd,kFormatTimer,280,nullptr);Layout();InvalidateRect(gGutter,nullptr,TRUE);return 0;}
+        if(id==ID_KEEP_INDENT){gKeepIndent=!gKeepIndent;CheckMenuItem(gOptionsMenu,ID_KEEP_INDENT,MF_BYCOMMAND | (gKeepIndent ? MF_CHECKED : MF_UNCHECKED));SetFocus(gEdit);return 0;}
+        if(id==ID_WORD_WRAP){SetFocus(gEdit);SetWordWrap(!gWordWrap);return 0;}
         if(id>=ID_RECENT_FIRST&&id<ID_RECENT_FIRST+10){size_t i=id-ID_RECENT_FIRST;if(i<gRecent.size())OpenPath(gRecent[i]);return 0;}
         switch(id){case ID_FILE_NEW:NewDocument();break;case ID_FILE_OPEN:OpenFilesDialog();break;case ID_FILE_SAVE:SaveDocument(gActive,false);break;case ID_FILE_SAVE_AS:SaveDocument(gActive,true);break;case ID_FILE_CLOSE:CloseDocument(gActive);break;case ID_FILE_EXIT:SendMessageW(hwnd,WM_CLOSE,0,0);break;
         case ID_RECENT_CLEAR:gRecent.clear();SaveRecent();RebuildRecentMenu();break;case ID_EDIT_UNDO:SendMessageW(gEdit,EM_UNDO,0,0);break;case ID_EDIT_REDO:SendMessageW(gEdit,EM_REDO,0,0);break;case ID_EDIT_CUT:SendMessageW(gEdit,WM_CUT,0,0);break;case ID_EDIT_COPY:SendMessageW(gEdit,WM_COPY,0,0);break;case ID_EDIT_PASTE:SendMessageW(gEdit,WM_PASTE,0,0);break;case ID_EDIT_SELECT_ALL:SendMessageW(gEdit,EM_SETSEL,0,-1);break;
         case ID_EDIT_FIND:ShowFindBar(false);break;case ID_EDIT_REPLACE:ShowFindBar(true);break;case ID_EDIT_GOTO:ShowGoToLine();break;case ID_FIND_PREV:FindNext(false);break;case ID_FIND_NEXT:FindNext(true);break;case ID_REPLACE_ONE:ReplaceOne();break;case ID_REPLACE_ALL:ReplaceAll();break;case ID_FIND_CLOSE:HideFindBar();break;
         case ID_HELP_SHORTCUTS:MessageBoxW(hwnd,L"Keyboard shortcuts\n\nCtrl+N   New document\nCtrl+O   Open files\nCtrl+S   Save\nCtrl+Shift+S   Save As\nCtrl+W   Close tab\nCtrl+F   Find\nCtrl+H   Replace\nCtrl+G   Go to Line\nF1   This reference\n\nClick the + button to create a tab.\nDouble-click an unsaved tab to rename it.\nDrag tabs to reorder them.",L"Nexusflow Notepad — Keyboard Shortcuts",MB_ICONINFORMATION);break;
-        case ID_HELP_ABOUT:MessageBoxW(hwnd,(wstring(kProduct)+L"\nVersion "+gVersion+L"\n\nA fast, distraction-free native Windows editor for plain text, notes, configuration, and source files. Includes tabs, search and replace, syntax highlighting, encodings, recent files, and automatic workspace recovery.").c_str(),L"About Nexusflow Notepad",MB_ICONINFORMATION);break;}
+        case ID_HELP_ABOUT:MessageBoxW(hwnd,(wstring(kProduct)+L"\nVersion "+kVersion+L"\n\nA fast, distraction-free native Windows editor for plain text, notes, configuration, and source files. Includes tabs, search and replace, white text, encodings, recent files, and automatic workspace recovery.").c_str(),L"About Nexusflow Notepad",MB_ICONINFORMATION);break;}
         return 0;}
     case WM_INITMENUPOPUP: if(reinterpret_cast<HMENU>(wp)==gRecentMenu)RebuildRecentMenu();return 0;
-    case WM_TIMER: if(wp==kHighlightTimer){KillTimer(hwnd,kHighlightTimer);ApplyHighlighting();}else if(wp==kNoticeTimer){KillTimer(hwnd,kNoticeTimer);SendMessageW(gStatus,SB_SETTEXTW,0,reinterpret_cast<LPARAM>(L"Ready"));}return 0;
+    case WM_TIMER: if(wp==kFormatTimer){KillTimer(hwnd,kFormatTimer);ApplyEditorFormatting();}else if(wp==kNoticeTimer){KillTimer(hwnd,kNoticeTimer);SendMessageW(gStatus,SB_SETTEXTW,0,reinterpret_cast<LPARAM>(L"Ready"));}return 0;
     case WM_DROPFILES:{HDROP drop=reinterpret_cast<HDROP>(wp);UINT count=DragQueryFileW(drop,0xFFFFFFFF,nullptr,0);for(UINT i=0;i<count;++i){UINT n=DragQueryFileW(drop,i,nullptr,0);wstring p(n+1,L'\0');DragQueryFileW(drop,i,p.data(),n+1);p.resize(n);OpenPath(p);}DragFinish(drop);return 0;}
     case WM_CTLCOLORSTATIC:
         if(reinterpret_cast<HWND>(lp)==gFindBar){SetBkColor(reinterpret_cast<HDC>(wp),RGB(225,225,225));return reinterpret_cast<LRESULT>(gFindBrush);}
@@ -1577,7 +1520,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     Gdiplus::GdiplusStartupInput gdiPlusInput;
     Gdiplus::GdiplusStartup(&gGdiPlusToken,&gdiPlusInput,nullptr);
     LoadLibraryW(L"Msftedit.dll");INITCOMMONCONTROLSEX controls{sizeof(controls),ICC_TAB_CLASSES|ICC_BAR_CLASSES};InitCommonControlsEx(&controls);
-    EnsureDataDirectory();LoadVersion();LoadRecent();RECT geometry{CW_USEDEFAULT,CW_USEDEFAULT,CW_USEDEFAULT,CW_USEDEFAULT};bool maximized=false;
+    EnsureDataDirectory();LoadRecent();RECT geometry{CW_USEDEFAULT,CW_USEDEFAULT,CW_USEDEFAULT,CW_USEDEFAULT};bool maximized=false;
     if(!LoadWorkspace(geometry,maximized)){gDocuments.emplace_back();gActive=0;geometry={CW_USEDEFAULT,CW_USEDEFAULT,1000,700};}
     gAppIcon=reinterpret_cast<HICON>(LoadImageW(instance,MAKEINTRESOURCEW(1),IMAGE_ICON,32,32,LR_DEFAULTCOLOR));
     if(!gAppIcon)gAppIcon=CreateProductIcon();

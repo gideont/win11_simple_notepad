@@ -3,3 +3,5 @@
 *.res
 *.o
 *.obj
+generated/
+install.sh

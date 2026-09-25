@@ -7,12 +7,12 @@
 - **REQ-003:** The application shall run as a standalone Windows application without requiring the user to install a separate programming-language runtime.
 - **REQ-004:** The application shall display its product icon in the application window and in Windows.
 - **REQ-005:** The application shall expose its current version in the About dialog, opened from the Help menu.
-- **REQ-006:** It shall be possible to change the displayed application version without rebuilding the application.
+- **REQ-006:** The build shall read the version from `version.txt` and embed the same value in the About dialog and Windows executable metadata so that the version remains available when the executable is copied without supporting files.
 
 ## Main window and appearance
 
 - **REQ-010:** The main window shall contain a menu bar, a tab strip, a text-editing area, an optional find-and-replace bar, and a status bar.
-- **REQ-011:** The application shall use a dark, distraction-free editor theme with clear selection, focus, hover, current-line, and syntax colors.
+- **REQ-011:** The application shall use a dark, distraction-free editor theme with uniform white document text and clear selection, focus, hover, and current-line backgrounds.
 - **REQ-012:** The tab strip shall use compact rounded tabs and shall clearly distinguish the selected tab from inactive tabs.
 - **REQ-013:** The menu bar and status bar shall use a contrasting light-grey appearance.
 - **REQ-014:** The default window size shall be approximately 1000 by 700 pixels, and the window shall not be resizable below 700 by 450 pixels.
@@ -24,7 +24,7 @@
 - **REQ-020:** The application shall allow users to enter and edit plain text.
 - **REQ-021:** The editor shall support standard text operations, including selection, cut, copy, paste, undo, redo, and select all, with familiar Windows keyboard behavior.
 - **REQ-022:** The editor shall use a monospaced font suitable for text and source-code editing.
-- **REQ-023:** The editor shall provide a visible top-bar `Word wrap` checkbox that is checked by default. Changing it shall reflow the editor immediately: when checked, long logical lines wrap to the editor width; when unchecked, each logical line remains on one visual row and horizontal scrolling is available.
+- **REQ-023:** The Options menu shall provide a checkable `Word wrap` item that is checked by default. Changing it shall reflow the editor immediately: when checked, long logical lines wrap to the editor width; when unchecked, each logical line remains on one visual row and horizontal scrolling is available.
 - **REQ-024:** A tab character shall align to four character spaces.
 - **REQ-025:** The editor shall show newline-delimited logical line numbers in a dedicated gutter. With word wrapping enabled, only the first visual row of each logical line shall be numbered and wrapped continuation rows shall remain blank; with wrapping disabled, the gutter shall show consecutive numbers without wrapped-row gaps.
 - **REQ-026:** The line-number gutter shall reserve space for at least three digits and shall expand for longer documents.
@@ -111,17 +111,18 @@
 - **REQ-111:** Pressing `Shift+Enter` on such a list line shall create a new line without continuing the list marker.
 - **REQ-112:** Automatic list continuation shall not occur when text is selected or when the text before the cursor does not match a supported list prefix.
 - **REQ-113:** When the cursor is on a line beginning with optional indentation followed by a decimal number, a period, and a space, pressing Enter shall continue the list with the incremented number.
-- **REQ-114:** The top bar shall provide a `Keep indent on Enter` checkbox that is unchecked by default. When checked, Enter on a non-list line shall preserve its leading spaces or tabs; list continuation shall continue to take precedence.
+- **REQ-114:** The Options menu shall provide a checkable `Keep indent on Enter` item that is unchecked by default. When checked, Enter on a non-list line shall preserve its leading spaces or tabs; list continuation shall continue to take precedence.
 
-## File types and highlighting
+## File types and text appearance
 
 - **REQ-120:** The application shall identify a document's file type from its filename extension.
 - **REQ-121:** The status bar shall display the active document's identified file type.
 - **REQ-122:** Unrecognized extensions and documents without a recognized extension shall be identified as `Plain Text`.
-- **REQ-123:** The application shall provide lightweight syntax highlighting for Python (`.py`, `.pyw`), JSON (`.json`), JavaScript (`.js`, `.jsx`), TypeScript (`.ts`, `.tsx`), SQL (`.sql`), Markdown (`.md`, `.markdown`), YAML (`.yaml`, `.yml`), HTML (`.html`, `.htm`), and CSS (`.css`).
-- **REQ-124:** Syntax highlighting shall distinguish the common language elements relevant to each supported file type, including keywords, built-ins, strings, numbers, comments, properties, tags, headings, and emphasis where applicable.
-- **REQ-125:** Renaming an unsaved tab or saving a document under a different extension shall immediately update its file type and syntax highlighting.
-- **REQ-126:** Syntax highlighting shall affect presentation only and shall never alter the document's text.
+- **REQ-123:** The application shall render all document text in the same white foreground for every file type, including Python, JSON, JavaScript, TypeScript, SQL, Markdown, YAML, HTML, CSS, and plain text.
+- **REQ-124:** Keywords, strings, numbers, comments, properties, tags, headings, and emphasis shall use the same white text as ordinary words; syntax coloring shall not be applied.
+- **REQ-125:** Renaming an unsaved tab or saving under a different extension shall immediately update the displayed file type while keeping all document text white.
+- **REQ-126:** Editor formatting shall affect presentation only and shall preserve document text, selection (including its anchor and active end), scroll position, modified state, and undo/redo history. Deferred formatting shall not interrupt extending a selection with the mouse or Shift+arrow keys.
+- **REQ-127:** Loaded, restored, typed, pasted, and dropped text shall remain white across tab changes, line breaks, and wrapping. Paste and text drop shall accept plain text without importing source colors or rich formatting.
 
 ## Workspace recovery
 
@@ -137,7 +138,7 @@
 
 ## Menus and help
 
-- **REQ-140:** The menu bar shall contain File, Edit, and Help menus.
+- **REQ-140:** The menu bar shall contain File, Edit, Options, and Help menus. Options shall contain Word wrap and Keep indent on Enter; these controls shall not appear in the tab bar.
 - **REQ-141:** The File menu shall provide New, Open, Save, Save As, Open Recent, Close Tab, and Exit actions.
 - **REQ-142:** The Edit menu shall provide Find, Replace, and Go to Line actions.
 - **REQ-143:** The Help menu shall provide Keyboard Shortcuts and About actions.
