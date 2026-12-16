@@ -141,6 +141,69 @@ void CheckSelectionContinuity() {
     ShowWindow(gMain, SW_HIDE);
 }
 
+void ControlKey(UINT key) {
+    BYTE keys[256]{};
+    keys[VK_CONTROL] = 0x80;
+    SetKeyboardState(keys);
+    SendMessageW(gEdit, WM_KEYDOWN, key, 1);
+    ZeroMemory(keys, sizeof(keys));
+    SetKeyboardState(keys);
+}
+
+wstring ClipboardText() {
+    if (!OpenClipboard(gEdit)) return L"";
+    HANDLE data = GetClipboardData(CF_UNICODETEXT);
+    const wchar_t* value = data ? static_cast<const wchar_t*>(GlobalLock(data)) : nullptr;
+    wstring text = value ? value : L"";
+    if (value) GlobalUnlock(data);
+    CloseClipboard();
+    return text;
+}
+
+void CheckClipboardFeedback() {
+    Load(L"clipboard.txt", L"alpha beta");
+    Select(0, 5);
+    ControlKey('C');
+    Check(ClipboardText() == L"alpha" && gStatusText[0] == L"Text copied",
+          "Ctrl+C copies selected text and shows feedback");
+    Check(Selection().cpMin == 0 && Selection().cpMax == 5,
+          "copy preserves selection");
+    SendMessageW(gMain, WM_TIMER, kNoticeTimer, 0);
+    Check(gStatusText[0] == L"Ready", "clipboard notice restores status");
+
+    SendMessageW(gMain, WM_COMMAND, ID_EDIT_COPY, 0);
+    Check(ClipboardText() == L"alpha" && gStatusText[0] == L"Text copied",
+          "context menu Copy uses the editor command path");
+    ControlKey('X');
+    Check(GetPositionAlignedEditText() == L" beta" && gStatusText[0] == L"Text cut",
+          "Ctrl+X cuts text and shows feedback");
+    ControlKey('V');
+    Check(GetPositionAlignedEditText() == L"alpha beta" && gStatusText[0] == L"Text pasted",
+          "Ctrl+V pastes text and shows feedback");
+
+    ShowWindow(gMain, SW_SHOWNOACTIVATE);
+    Select(0, 5);
+    POINTL point{};
+    SendMessageW(gEdit, EM_POSFROMCHAR, reinterpret_cast<WPARAM>(&point), 2);
+    SendMessageW(gEdit, WM_RBUTTONDOWN, MK_RBUTTON, MAKELPARAM(point.x, point.y + 2));
+    Check(Selection().cpMin == 0 && Selection().cpMax == 5,
+          "right-click inside selection preserves it");
+    gPreserveRightClickSelection = false; // Avoid opening a modal popup in this test.
+    ShowWindow(gMain, SW_HIDE);
+
+    NewDocument();
+    Load(L"second.txt", L"second tab");
+    Select(0, 6);
+    SendMessageW(gMain, WM_COMMAND, ID_EDIT_COPY, 0);
+    Check(ClipboardText() == L"second" && gStatusText[0] == L"Text copied",
+          "copy feedback follows the active tab");
+    SelectDocument(0);
+    Select(0, 5);
+    SendMessageW(gMain, WM_COMMAND, ID_EDIT_COPY, 0);
+    Check(ClipboardText() == L"alpha" && gStatusText[0] == L"Text copied",
+          "copy feedback works after switching back");
+}
+
 void CheckRichTextPaste() {
     // The test's private window station has its own clipboard.
     const wchar_t* pasted = L"orange text, Unicode \u03bb, and 'quotes'";
@@ -237,6 +300,58 @@ int wmain() {
                          WS_OVERLAPPEDWINDOW, 0, 0, 1000, 700,
                          nullptr, nullptr, gInstance, nullptr);
     if (!gMain || !gEdit) return 2;
+    RefreshAllTabs();
+    SelectDocument(gActive);
+    Layout();
+    InvalidateRect(gTabs, nullptr, FALSE);
+    RECT single{}, singleViewport{};
+    TabCtrl_GetItemRect(gTabs, 0, &single);
+    GetClientRect(gTabs, &singleViewport);
+    Check(TabCtrl_GetItemCount(gTabs) == 1 && TabCtrl_GetCurSel(gTabs) == 0 &&
+          single.left >= singleViewport.left && single.right <= singleViewport.right,
+          "single restored tab is visible");
+
+    for (int i = 1; i < 5; ++i) gDocuments.emplace_back();
+    gActive = 4;
+    RefreshAllTabs();
+    SelectDocument(gActive);
+    RECT first{}, last{}, viewport{};
+    TabCtrl_GetItemRect(gTabs, 0, &first);
+    TabCtrl_GetItemRect(gTabs, 4, &last);
+    GetClientRect(gTabs, &viewport);
+    Check(TabCtrl_GetItemCount(gTabs) == 5 && TabCtrl_GetCurSel(gTabs) == 4 &&
+          first.left >= viewport.left && last.right <= viewport.right,
+          "restored tabs fit with the last tab selected");
+    MoveWindow(gMain, 0, 0, 600, 700, TRUE);
+    TabCtrl_GetItemRect(gTabs, 4, &last);
+    GetClientRect(gTabs, &viewport);
+    Check(last.left >= viewport.left && last.right <= viewport.right,
+          "last selected tab stays visible when the window narrows");
+    gDocuments.resize(1);
+    gActive = 0;
+    RefreshAllTabs();
+    for (int i = 1; i < 5; ++i) gDocuments.emplace_back();
+    gActive = 4;
+    RefreshAllTabs();
+    SelectDocument(gActive);
+    TabCtrl_GetItemRect(gTabs, 0, &first);
+    TabCtrl_GetItemRect(gTabs, 4, &last);
+    GetClientRect(gTabs, &viewport);
+    Check(TabCtrl_GetCurSel(gTabs) == 4 && first.left < viewport.left &&
+          last.left >= viewport.left && last.right <= viewport.right,
+          "overflow startup keeps the last restored tab visible");
+    MoveWindow(gMain, 0, 0, 1000, 700, TRUE);
+    TabCtrl_GetItemRect(gTabs, 0, &first);
+    TabCtrl_GetItemRect(gTabs, 4, &last);
+    GetClientRect(gTabs, &viewport);
+    Check(first.left >= viewport.left && last.right <= viewport.right,
+          "all restored tabs reappear after widening the window");
+    gDocuments.resize(1);
+    gActive = 0;
+    RefreshAllTabs();
+    SelectDocument(gActive);
+
+    CheckClipboardFeedback();
 
     const wstring sample =
         L"# ESP32 Radio KiCad schematic\r\n\r\n"

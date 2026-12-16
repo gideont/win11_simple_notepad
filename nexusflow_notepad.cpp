@@ -48,7 +48,7 @@ enum CommandId {
     ID_HELP_SHORTCUTS = 300, ID_HELP_ABOUT,
     ID_FIND_TEXT = 400, ID_REPLACE_TEXT, ID_FIND_PREV, ID_FIND_NEXT,
     ID_REPLACE_ONE, ID_REPLACE_ALL, ID_FIND_CLOSE, ID_KEEP_INDENT,
-    ID_WORD_WRAP
+    ID_WORD_WRAP, ID_EDIT_DELETE
 };
 
 enum class Encoding : uint32_t { Utf8, Utf8Bom, Windows1252 };
@@ -68,6 +68,7 @@ struct Document {
 HINSTANCE gInstance = nullptr;
 HWND gMain = nullptr, gTabs = nullptr, gEdit = nullptr, gGutter = nullptr;
 HWND gStatus = nullptr, gFindBar = nullptr, gFindText = nullptr;
+HWND gTabScroller = nullptr, gTabTooltips = nullptr;
 HWND gReplaceText = nullptr, gRename = nullptr;
 HMENU gRecentMenu = nullptr, gHelpMenu = nullptr, gOptionsMenu = nullptr;
 HFONT gUiFont = nullptr, gEditorFont = nullptr, gStatusFont = nullptr;
@@ -85,6 +86,10 @@ bool gMouseSelecting = false;
 bool gSuppressReturnChar = false;
 bool gNewTabPressed = false;
 bool gNewTabHover = false;
+int gScrollHover = -1, gScrollPressed = -1;
+bool gPreserveRightClickSelection = false;
+unsigned long gEditChangeSerial = 0;
+int gClipboardOperationDepth = 0;
 RECT gNewTabRect{};
 wstring gStatusText[4] = {L"Ready", L"", L"", L""};
 int gStatusParts[4] = {0, 0, 0, -1};
@@ -331,7 +336,51 @@ void SetEditText(const wstring& value) {
 void Notice(const wstring& text) {
     SendMessageW(gStatus, SB_SETTEXTW, 0, reinterpret_cast<LPARAM>(text.c_str()));
     KillTimer(gMain, kNoticeTimer);
-    SetTimer(gMain, kNoticeTimer, 3500, nullptr);
+    SetTimer(gMain, kNoticeTimer, 3000, nullptr);
+}
+
+bool HasSelection() {
+    CHARRANGE selection{};
+    SendMessageW(gEdit, EM_EXGETSEL, 0, reinterpret_cast<LPARAM>(&selection));
+    return selection.cpMin != selection.cpMax;
+}
+
+bool CanPasteText() {
+    return IsClipboardFormatAvailable(CF_UNICODETEXT) ||
+           IsClipboardFormatAvailable(CF_TEXT) ||
+           IsClipboardFormatAvailable(CF_OEMTEXT);
+}
+
+void ShowEditorContextMenu(HWND edit, LPARAM position) {
+    const bool selected = HasSelection();
+    const bool writable = !(SendMessageW(edit, EM_GETOPTIONS, 0, 0) & ECO_READONLY);
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    auto add = [&](UINT id, const wchar_t* label, bool enabled) {
+        AppendMenuW(menu, MF_STRING | (enabled ? MF_ENABLED : MF_GRAYED), id, label);
+    };
+    add(ID_EDIT_UNDO, L"&Undo\tCtrl+Z", writable && SendMessageW(edit, EM_CANUNDO, 0, 0));
+    add(ID_EDIT_REDO, L"&Redo\tCtrl+Y", writable && SendMessageW(edit, EM_CANREDO, 0, 0));
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    add(ID_EDIT_CUT, L"Cu&t\tCtrl+X", writable && selected);
+    add(ID_EDIT_COPY, L"&Copy\tCtrl+C", selected);
+    add(ID_EDIT_PASTE, L"&Paste\tCtrl+V", writable && CanPasteText());
+    add(ID_EDIT_DELETE, L"&Delete\tDel", writable && selected);
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    add(ID_EDIT_SELECT_ALL, L"Select &All\tCtrl+A", GetWindowTextLengthW(edit) > 0);
+    POINT point{GET_X_LPARAM(position), GET_Y_LPARAM(position)};
+    if (position == -1) {
+        CHARRANGE selection{};
+        SendMessageW(edit, EM_EXGETSEL, 0, reinterpret_cast<LPARAM>(&selection));
+        POINTL caret{};
+        SendMessageW(edit, EM_POSFROMCHAR, reinterpret_cast<WPARAM>(&caret), selection.cpMax);
+        point = {caret.x, caret.y};
+        ClientToScreen(edit, &point);
+    }
+    UINT command = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                                    point.x, point.y, gMain, nullptr);
+    DestroyMenu(menu);
+    if (command) SendMessageW(gMain, WM_COMMAND, command, 0);
 }
 
 void UpdateStatus();
@@ -342,6 +391,8 @@ void NewDocument();
 void Layout();
 LRESULT CALLBACK RenameProc(HWND, UINT, WPARAM, LPARAM);
 void DrawTab(const DRAWITEMSTRUCT*);
+void EnsureTabScroller();
+void UpdateTabTooltips();
 
 void SaveEditState() {
     if (gActive < 0 || gActive >= static_cast<int>(gDocuments.size())) return;
@@ -833,6 +884,38 @@ bool HandleReturn() {
 
 LRESULT CALLBACK EditSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
                               UINT_PTR, DWORD_PTR) {
+    if (msg == WM_CONTEXTMENU) {
+        ShowEditorContextMenu(hwnd, lParam);
+        return 0;
+    }
+    if (msg == WM_RBUTTONDOWN) {
+        CHARRANGE selection{};
+        SendMessageW(hwnd, EM_EXGETSEL, 0, reinterpret_cast<LPARAM>(&selection));
+        POINTL point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        LONG character = static_cast<LONG>(SendMessageW(hwnd, EM_CHARFROMPOS, 0,
+                                                        reinterpret_cast<LPARAM>(&point)));
+        gPreserveRightClickSelection = selection.cpMin <= character &&
+                                       character < selection.cpMax;
+        if (gPreserveRightClickSelection) return 0;
+    }
+    if (msg == WM_RBUTTONUP && gPreserveRightClickSelection) {
+        gPreserveRightClickSelection = false;
+        POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        ClientToScreen(hwnd, &point);
+        ShowEditorContextMenu(hwnd, MAKELPARAM(point.x, point.y));
+        return 0;
+    }
+    const bool keyboardClipboard = msg == WM_KEYDOWN &&
+        (GetKeyState(VK_CONTROL) & 0x8000) && !(GetKeyState(VK_MENU) & 0x8000) &&
+        (wParam == 'C' || wParam == 'X' || wParam == 'V');
+    const bool directClipboard = msg == WM_COPY || msg == WM_CUT || msg == WM_PASTE;
+    const bool observeClipboard = keyboardClipboard || directClipboard;
+    const bool outerClipboard = observeClipboard && gClipboardOperationDepth == 0;
+    const bool selectedBefore = outerClipboard && HasSelection();
+    const bool pasteAvailable = outerClipboard && CanPasteText();
+    const unsigned long changesBefore = gEditChangeSerial;
+    const DWORD clipboardBefore = outerClipboard ? GetClipboardSequenceNumber() : 0;
+    if (observeClipboard) ++gClipboardOperationDepth;
     if (msg == WM_LBUTTONDOWN) {
         // Let RichEdit maintain the anchor and active end for clicks,
         // Shift+clicks, and drags in either direction.
@@ -869,6 +952,21 @@ LRESULT CALLBACK EditSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
         return 0;
     }
     LRESULT result = DefSubclassProc(hwnd, msg, wParam, lParam);
+    if (observeClipboard) {
+        --gClipboardOperationDepth;
+        if (outerClipboard) {
+            const bool copied = keyboardClipboard ? wParam == 'C' : msg == WM_COPY;
+            const bool cut = keyboardClipboard ? wParam == 'X' : msg == WM_CUT;
+            const bool pasted = keyboardClipboard ? wParam == 'V' : msg == WM_PASTE;
+            if (copied && selectedBefore && GetClipboardSequenceNumber() != clipboardBefore)
+                Notice(L"Text copied");
+            else if (cut && selectedBefore && gEditChangeSerial != changesBefore &&
+                     GetClipboardSequenceNumber() != clipboardBefore)
+                Notice(L"Text cut");
+            else if (pasted && pasteAvailable && gEditChangeSerial != changesBefore)
+                Notice(L"Text pasted");
+        }
+    }
     if (msg == WM_LBUTTONUP || msg == WM_CAPTURECHANGED) {
         gMouseSelecting = false;
     }
@@ -1065,9 +1163,216 @@ int TabDropIndex(HWND hwnd, int source, int draggedLeft) {
     return destination;
 }
 
+// The tab control creates a horizontal up-down child only when tabs overflow.
+// Keep that child for its scrolling logic, but paint its two buttons ourselves.
+void DrawNavButton(HDC dc, RECT rect, int icon, bool hovered, bool pressed, bool enabled) {
+    Gdiplus::Graphics graphics(dc);
+    graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    graphics.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+    const float left = static_cast<float>(rect.left + 1);
+    const float top = static_cast<float>(rect.top + 1);
+    const float width = static_cast<float>(std::max(1L, rect.right - rect.left - 2));
+    const float height = static_cast<float>(std::max(1L, rect.bottom - rect.top - 2));
+    if (enabled && (hovered || pressed)) {
+        Gdiplus::GraphicsPath path;
+        const float radius = std::min(5.0f, height / 4.0f);
+        const float diameter = radius * 2.0f;
+        path.AddArc(left, top, diameter, diameter, 180, 90);
+        path.AddArc(left + width - diameter, top, diameter, diameter, 270, 90);
+        path.AddArc(left + width - diameter, top + height - diameter, diameter, diameter, 0, 90);
+        path.AddArc(left, top + height - diameter, diameter, diameter, 90, 90);
+        path.CloseFigure();
+        Gdiplus::SolidBrush fill(pressed ? Gdiplus::Color(255, 184, 184, 188)
+                                          : Gdiplus::Color(255, 202, 202, 205));
+        graphics.FillPath(&fill, &path);
+    }
+    const float cx = (rect.left + rect.right) / 2.0f;
+    const float cy = (rect.top + rect.bottom) / 2.0f;
+    const float reach = std::min(width, height) * 0.23f;
+    Gdiplus::Pen pen(enabled ? Gdiplus::Color(255, 72, 72, 76)
+                             : Gdiplus::Color(255, 154, 154, 158), 1.6f);
+    pen.SetStartCap(Gdiplus::LineCapRound);
+    pen.SetEndCap(Gdiplus::LineCapRound);
+    pen.SetLineJoin(Gdiplus::LineJoinRound);
+    if (icon == 0) {
+        graphics.DrawLine(&pen, cx + reach * 0.4f, cy - reach, cx - reach * 0.5f, cy);
+        graphics.DrawLine(&pen, cx - reach * 0.5f, cy, cx + reach * 0.4f, cy + reach);
+    } else if (icon == 1) {
+        graphics.DrawLine(&pen, cx - reach * 0.4f, cy - reach, cx + reach * 0.5f, cy);
+        graphics.DrawLine(&pen, cx + reach * 0.5f, cy, cx - reach * 0.4f, cy + reach);
+    } else {
+        graphics.DrawLine(&pen, cx - reach, cy, cx + reach, cy);
+        graphics.DrawLine(&pen, cx, cy - reach, cx, cy + reach);
+    }
+}
+
+int ScrollButtonAt(HWND hwnd, POINT point) {
+    RECT rect{}; GetClientRect(hwnd, &rect);
+    if (!PtInRect(&rect, point)) return -1;
+    return point.x < (rect.left + rect.right) / 2 ? 0 : 1;
+}
+
+bool ScrollButtonEnabled(HWND hwnd, int button) {
+    const int count = TabCtrl_GetItemCount(gTabs);
+    if (count <= 0 || !IsWindowVisible(hwnd)) return false;
+    RECT first{}, last{}, viewport{};
+    if (!TabCtrl_GetItemRect(gTabs, 0, &first) ||
+        !TabCtrl_GetItemRect(gTabs, count - 1, &last)) return false;
+    GetWindowRect(hwnd, &viewport);
+    MapWindowPoints(nullptr, gTabs, reinterpret_cast<POINT*>(&viewport), 2);
+    return button == 0 ? first.left < 0 : last.right > viewport.left;
+}
+
+void PaintTabScroller(HWND hwnd, HDC dc) {
+    RECT rect{}; GetClientRect(hwnd, &rect);
+    if (rect.right <= 0 || rect.bottom <= 0) return;
+    HDC buffer = CreateCompatibleDC(dc);
+    HBITMAP bitmap = CreateCompatibleBitmap(dc, rect.right, rect.bottom);
+    HGDIOBJ oldBitmap = SelectObject(buffer, bitmap);
+    HBRUSH background = CreateSolidBrush(RGB(218, 218, 220));
+    FillRect(buffer, &rect, background);
+    DeleteObject(background);
+    const int middle = (rect.left + rect.right) / 2;
+    RECT left{rect.left, rect.top, middle, rect.bottom};
+    RECT right{middle, rect.top, rect.right, rect.bottom};
+    DrawNavButton(buffer, left, 0, gScrollHover == 0, gScrollPressed == 0,
+                  ScrollButtonEnabled(hwnd, 0));
+    DrawNavButton(buffer, right, 1, gScrollHover == 1, gScrollPressed == 1,
+                  ScrollButtonEnabled(hwnd, 1));
+    BitBlt(dc, 0, 0, rect.right, rect.bottom, buffer, 0, 0, SRCCOPY);
+    SelectObject(buffer, oldBitmap);
+    DeleteObject(bitmap);
+    DeleteDC(buffer);
+}
+
+LRESULT CALLBACK TabScrollSubclass(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
+                                   UINT_PTR, DWORD_PTR) {
+    if (msg == WM_ERASEBKGND) return 1;
+    if (msg == WM_PAINT) {
+        PAINTSTRUCT paint{};
+        HDC dc = BeginPaint(hwnd, &paint);
+        PaintTabScroller(hwnd, dc);
+        EndPaint(hwnd, &paint);
+        return 0;
+    }
+    if (msg == WM_PRINTCLIENT) {
+        PaintTabScroller(hwnd, reinterpret_cast<HDC>(wp));
+        return 0;
+    }
+    if (msg == WM_MOUSEMOVE) {
+        POINT point{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        int hover = ScrollButtonAt(hwnd, point);
+        if (hover != gScrollHover) {
+            gScrollHover = hover;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        TRACKMOUSEEVENT tracking{sizeof(tracking), TME_LEAVE, hwnd, 0};
+        TrackMouseEvent(&tracking);
+        if (gScrollPressed >= 0) {
+            LRESULT result = DefSubclassProc(hwnd, msg, wp, lp);
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return result;
+        }
+        return 0;
+    }
+    if (msg == WM_MOUSELEAVE) {
+        gScrollHover = -1;
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    }
+    if (msg == WM_LBUTTONDOWN) {
+        POINT point{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        int button = ScrollButtonAt(hwnd, point);
+        if (button < 0 || !ScrollButtonEnabled(hwnd, button)) return 0;
+        gScrollPressed = button;
+    }
+    if (msg == WM_LBUTTONUP || msg == WM_CAPTURECHANGED) gScrollPressed = -1;
+    LRESULT result = DefSubclassProc(hwnd, msg, wp, lp);
+    if (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP || msg == WM_CAPTURECHANGED)
+        RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE);
+    return result;
+}
+
+void UpdateTabTooltips() {
+    if (!gTabTooltips) return;
+    TOOLINFOW plus{}; plus.cbSize = sizeof(plus);
+    plus.hwnd = gMain; plus.uId = 3; plus.rect = gNewTabRect;
+    SendMessageW(gTabTooltips, TTM_NEWTOOLRECTW, 0, reinterpret_cast<LPARAM>(&plus));
+    if (!gTabScroller) return;
+    RECT rect{}; GetClientRect(gTabScroller, &rect);
+    for (UINT id = 1; id <= 2; ++id) {
+        TOOLINFOW tool{}; tool.cbSize = sizeof(tool);
+        tool.hwnd = gTabScroller; tool.uId = id;
+        tool.rect = id == 1 ? RECT{0, 0, rect.right / 2, rect.bottom}
+                            : RECT{rect.right / 2, 0, rect.right, rect.bottom};
+        SendMessageW(gTabTooltips, TTM_NEWTOOLRECTW, 0,
+                     reinterpret_cast<LPARAM>(&tool));
+    }
+}
+
+void EnsureTabScroller() {
+    HWND scroller = FindWindowExW(gTabs, nullptr, UPDOWN_CLASSW, nullptr);
+    if (scroller == gTabScroller) return;
+    if (gTabScroller && gTabTooltips) {
+        for (UINT id = 1; id <= 2; ++id) {
+            TOOLINFOW oldTool{}; oldTool.cbSize = sizeof(oldTool);
+            oldTool.hwnd = gTabScroller; oldTool.uId = id;
+            SendMessageW(gTabTooltips, TTM_DELTOOLW, 0,
+                         reinterpret_cast<LPARAM>(&oldTool));
+        }
+    }
+    gTabScroller = scroller;
+    gScrollHover = gScrollPressed = -1;
+    if (!scroller) return;
+    SetWindowSubclass(scroller, TabScrollSubclass, 1, 0);
+    LONG_PTR style = GetWindowLongPtrW(scroller, GWL_STYLE);
+    LONG_PTR extended = GetWindowLongPtrW(scroller, GWL_EXSTYLE);
+    if (style & WS_BORDER) SetWindowLongPtrW(scroller, GWL_STYLE, style & ~WS_BORDER);
+    if (extended & (WS_EX_CLIENTEDGE | WS_EX_STATICEDGE))
+        SetWindowLongPtrW(scroller, GWL_EXSTYLE,
+                          extended & ~(WS_EX_CLIENTEDGE | WS_EX_STATICEDGE));
+    if ((style & WS_BORDER) || (extended & (WS_EX_CLIENTEDGE | WS_EX_STATICEDGE)))
+        SetWindowPos(scroller, nullptr, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+    if (gTabTooltips) {
+        for (UINT id = 1; id <= 2; ++id) {
+            TOOLINFOW tool{}; tool.cbSize = sizeof(tool);
+            tool.uFlags = TTF_SUBCLASS;
+            tool.hwnd = scroller; tool.uId = id;
+            tool.lpszText = const_cast<LPWSTR>(id == 1 ? L"Scroll tabs left"
+                                                    : L"Scroll tabs right");
+            SendMessageW(gTabTooltips, TTM_ADDTOOLW, 0,
+                         reinterpret_cast<LPARAM>(&tool));
+        }
+        UpdateTabTooltips();
+    }
+}
+
+void CreateTabTooltips() {
+    gTabTooltips = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
+        WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP, CW_USEDEFAULT, CW_USEDEFAULT,
+        CW_USEDEFAULT, CW_USEDEFAULT, gMain, nullptr, gInstance, nullptr);
+    if (!gTabTooltips) return;
+    SetWindowPos(gTabTooltips, HWND_TOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    TOOLINFOW plus{}; plus.cbSize = sizeof(plus);
+    plus.uFlags = TTF_SUBCLASS;
+    plus.hwnd = gMain; plus.uId = 3;
+    plus.lpszText = const_cast<LPWSTR>(L"New tab");
+    SendMessageW(gTabTooltips, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&plus));
+    EnsureTabScroller();
+    UpdateTabTooltips();
+}
+
 LRESULT CALLBACK TabSubclass(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
     if (msg == WM_ERASEBKGND) return 1;
+    if (msg == WM_SIZE || (msg == WM_PARENTNOTIFY && LOWORD(wp) == WM_CREATE)) {
+        LRESULT result = CallWindowProcW(gTabOriginal, hwnd, msg, wp, lp);
+        EnsureTabScroller();
+        UpdateTabTooltips();
+        return result;
+    }
     if (msg == WM_PAINT) {
         PAINTSTRUCT paint{}; HDC dc = BeginPaint(hwnd, &paint);
         RECT client{}; GetClientRect(hwnd, &client);
@@ -1247,24 +1552,21 @@ void DrawTab(const DRAWITEMSTRUCT* item) {
 
 void DrawNewTabGlyph(HDC dc) {
     if (IsRectEmpty(&gNewTabRect)) return;
-    HBRUSH background = CreateSolidBrush(RGB(218,218,220));
-    FillRect(dc, &gNewTabRect, background); DeleteObject(background);
-    if (gNewTabHover || gNewTabPressed) {
-        RECT hover = gNewTabRect; InflateRect(&hover, -2, -2);
-        HBRUSH hoverBrush = CreateSolidBrush(gNewTabPressed ? RGB(184,184,188) : RGB(202,202,205));
-        HGDIOBJ oldBrush = SelectObject(dc, hoverBrush);
-        HPEN noBorder = CreatePen(PS_NULL, 0, 0); HGDIOBJ oldBorder = SelectObject(dc, noBorder);
-        RoundRect(dc, hover.left, hover.top, hover.right, hover.bottom, 8, 8);
-        SelectObject(dc, oldBorder); DeleteObject(noBorder);
-        SelectObject(dc, oldBrush); DeleteObject(hoverBrush);
-    }
-    int x = (gNewTabRect.left + gNewTabRect.right) / 2;
-    int y = (gNewTabRect.top + gNewTabRect.bottom) / 2;
-    HPEN pen = CreatePen(PS_SOLID, 1, RGB(72,72,76));
-    HGDIOBJ oldPen = SelectObject(dc, pen);
-    MoveToEx(dc, x - 5, y, nullptr); LineTo(dc, x + 6, y);
-    MoveToEx(dc, x, y - 5, nullptr); LineTo(dc, x, y + 6);
-    SelectObject(dc, oldPen); DeleteObject(pen);
+    const int width = gNewTabRect.right - gNewTabRect.left;
+    const int height = gNewTabRect.bottom - gNewTabRect.top;
+    HDC buffer = CreateCompatibleDC(dc);
+    HBITMAP bitmap = CreateCompatibleBitmap(dc, width, height);
+    HGDIOBJ oldBitmap = SelectObject(buffer, bitmap);
+    RECT local{0, 0, width, height};
+    HBRUSH background = CreateSolidBrush(RGB(218, 218, 220));
+    FillRect(buffer, &local, background);
+    DeleteObject(background);
+    DrawNavButton(buffer, local, 2, gNewTabHover, gNewTabPressed, true);
+    BitBlt(dc, gNewTabRect.left, gNewTabRect.top, width, height,
+           buffer, 0, 0, SRCCOPY);
+    SelectObject(buffer, oldBitmap);
+    DeleteObject(bitmap);
+    DeleteDC(buffer);
 }
 
 void ShowGoToLine() {
@@ -1407,26 +1709,51 @@ void CreateFindBar() {
     SetWindowSubclass(gFindText,FindEditSubclass,1,0); SetWindowSubclass(gReplaceText,FindEditSubclass,2,0);
 }
 
+int TabControlWidthFor(int clientWidth, int tabCount) {
+    int areaRight = std::max(32, clientWidth);
+    int desiredWidth = tabCount * 160 + 4;
+    return desiredWidth + 32 <= areaRight ? desiredWidth : std::max(0, areaRight - 32);
+}
+
 void Layout() {
     if(!gMain)return;
     RECT rc{};GetClientRect(gMain,&rc);
     int statusTop=std::max(0L,rc.bottom-kStatusHeight);
-    SetWindowPos(gStatus,HWND_TOP,0,std::max(0,statusTop-2),rc.right,
-                 std::min<int>(kStatusHeight+2,rc.bottom),SWP_SHOWWINDOW);
+    SetWindowPos(gStatus,HWND_TOP,0,statusTop,rc.right,
+                 std::min<int>(kStatusHeight,rc.bottom),SWP_SHOWWINDOW);
     int lineCount = gEdit ? static_cast<int>(LogicalLineStarts(GetPositionAlignedEditText()).size()) : 1;
     int digits = 1; for (int n = lineCount; n >= 10; n /= 10) ++digits;
     int tabH=25, findH=IsWindowVisible(gFindBar)?38:0, gutterW=50 + std::max(0, digits - 3) * 8;
     int tabAreaRight = std::max(32L, rc.right);
-    int tabCount = TabCtrl_GetItemCount(gTabs);
+    int tabCount = static_cast<int>(gDocuments.size());
     int desiredTabWidth = tabCount * 160 + 4;
-    bool tabsFit = desiredTabWidth + 32 <= tabAreaRight;
-    int tabControlWidth = tabsFit ? desiredTabWidth : std::max(0, tabAreaRight - 32);
+    int tabControlWidth = TabControlWidthFor(rc.right, tabCount);
+    bool tabsFit = tabControlWidth == desiredTabWidth;
     MoveWindow(gTabs,0,0,tabControlWidth,tabH,TRUE);
+    EnsureTabScroller();
+    if (tabCount == TabCtrl_GetItemCount(gTabs) && gActive >= 0 && gActive < tabCount) {
+        RECT activeRect{}, viewport{};
+        if (TabCtrl_GetItemRect(gTabs, gActive, &activeRect)) {
+            GetClientRect(gTabs, &viewport);
+            if (gTabScroller && IsWindowVisible(gTabScroller)) {
+                RECT scroller{};
+                GetWindowRect(gTabScroller, &scroller);
+                MapWindowPoints(nullptr, gTabs, reinterpret_cast<POINT*>(&scroller), 2);
+                viewport.right = std::min(viewport.right, scroller.left);
+            }
+            if (activeRect.left < viewport.left || activeRect.right > viewport.right) {
+                // A resize does not scroll an already-selected native tab into view.
+                TabCtrl_SetCurSel(gTabs, gActive == 0 ? tabCount - 1 : 0);
+                TabCtrl_SetCurSel(gTabs, gActive);
+            }
+        }
+    }
     int plusX = tabsFit ? tabControlWidth + 1 : tabAreaRight - 29;
     RECT oldPlus = gNewTabRect;
     gNewTabRect = {plusX, 1, plusX + 28, tabH - 1};
-    InvalidateRect(gMain, &oldPlus, TRUE);
-    InvalidateRect(gMain, &gNewTabRect, TRUE);
+    InvalidateRect(gMain, &oldPlus, FALSE);
+    InvalidateRect(gMain, &gNewTabRect, FALSE);
+    UpdateTabTooltips();
     MoveWindow(gFindBar,0,tabH,rc.right,findH,TRUE);
     if(findH){int y=6,h=25,x=8;MoveWindow(gFindText,x,y,140,h,TRUE);x+=148;MoveWindow(GetDlgItem(gFindBar,ID_FIND_PREV),x,y,60,h,TRUE);x+=64;MoveWindow(GetDlgItem(gFindBar,ID_FIND_NEXT),x,y,55,h,TRUE);x+=59;
         if(gFindReplaceMode){MoveWindow(gReplaceText,x,y,130,h,TRUE);x+=134;MoveWindow(GetDlgItem(gFindBar,ID_REPLACE_ONE),x,y,65,h,TRUE);x+=69;MoveWindow(GetDlgItem(gFindBar,ID_REPLACE_ALL),x,y,75,h,TRUE);x+=79;}MoveWindow(GetDlgItem(gFindBar,ID_FIND_CLOSE),rc.right-38,y,28,h,TRUE);}
@@ -1446,7 +1773,12 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         gUiFont=CreateFontW(-13,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
         gEditorFont=CreateFontW(-14,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,FIXED_PITCH,L"Consolas");
         gStatusFont=CreateFontW(-12,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
-        gTabs=CreateWindowExW(0,WC_TABCONTROLW,L"",WS_CHILD|WS_VISIBLE|TCS_OWNERDRAWFIXED|TCS_FIXEDWIDTH|TCS_SINGLELINE,0,0,0,0,hwnd,nullptr,gInstance,nullptr);
+        // Size the native tab viewport before restored items and selection are inserted.
+        // Inserting into a zero-width tab control leaves its initial scroll range stale.
+        RECT initialClient{}; GetClientRect(hwnd, &initialClient);
+        int initialTabWidth = TabControlWidthFor(initialClient.right,
+            static_cast<int>(gDocuments.size()));
+        gTabs=CreateWindowExW(0,WC_TABCONTROLW,L"",WS_CHILD|WS_VISIBLE|TCS_OWNERDRAWFIXED|TCS_FIXEDWIDTH|TCS_SINGLELINE,0,0,initialTabWidth,25,hwnd,nullptr,gInstance,nullptr);
         SendMessageW(gTabs,WM_SETFONT,reinterpret_cast<WPARAM>(gUiFont),TRUE);SendMessageW(gTabs,TCM_SETITEMSIZE,0,MAKELPARAM(160,25));
         gTabOriginal=reinterpret_cast<WNDPROC>(SetWindowLongPtrW(gTabs,GWLP_WNDPROC,reinterpret_cast<LONG_PTR>(TabSubclass)));
         gGutter=CreateWindowW(kGutterClass,L"",WS_CHILD|WS_VISIBLE,0,0,0,0,hwnd,nullptr,gInstance,nullptr);
@@ -1461,12 +1793,17 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         SetWordWrap(gWordWrap);
         SetWindowSubclass(gEdit,EditSubclass,1,0);
         gStatus=CreateWindowW(kStatusClass,L"Ready",WS_CHILD|WS_VISIBLE,0,0,0,0,hwnd,nullptr,gInstance,nullptr);SendMessageW(gStatus,WM_SETFONT,reinterpret_cast<WPARAM>(gStatusFont),TRUE);
-        CreateFindBar();CreateMenus();DragAcceptFiles(hwnd,TRUE);RefreshAllTabs();SelectDocument(gActive);Layout();return 0;}
+        CreateFindBar();CreateMenus();CreateTabTooltips();DragAcceptFiles(hwnd,TRUE);Layout();return 0;}
     case WM_SIZE: Layout();return 0;
+    case WM_ERASEBKGND: return 1;
     case WM_PAINT: {
         PAINTSTRUCT paint{}; HDC dc=BeginPaint(hwnd,&paint);
         HBRUSH background=CreateSolidBrush(RGB(218,218,220));
+        int saved = SaveDC(dc);
+        if (!IsRectEmpty(&gNewTabRect)) ExcludeClipRect(dc, gNewTabRect.left,
+            gNewTabRect.top, gNewTabRect.right, gNewTabRect.bottom);
         FillRect(dc,&paint.rcPaint,background);DeleteObject(background);
+        RestoreDC(dc, saved);
         DrawNewTabGlyph(dc);EndPaint(hwnd,&paint);return 0;}
     case WM_LBUTTONDOWN: {
         POINT point{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
@@ -1491,12 +1828,12 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_NOTIFY: {auto* h=reinterpret_cast<NMHDR*>(lp);if(h->hwndFrom==gEdit){if(h->code==EN_SELCHANGE){UpdateStatus();InvalidateRect(gGutter,nullptr,TRUE);if(!gMouseSelecting){KillTimer(hwnd,kFormatTimer);SetTimer(hwnd,kFormatTimer,90,nullptr);}} }break;}
     case WM_COMMAND: {
         int id=LOWORD(wp);
-        if(HIWORD(wp)==EN_CHANGE && reinterpret_cast<HWND>(lp)==gEdit && !gLoading){Document& d=gDocuments[gActive];d.text=GetEditText();d.modified=true;RefreshTab(gActive);UpdateTitle();UpdateStatus();KillTimer(hwnd,kFormatTimer);SetTimer(hwnd,kFormatTimer,280,nullptr);Layout();InvalidateRect(gGutter,nullptr,TRUE);return 0;}
+        if(HIWORD(wp)==EN_CHANGE && reinterpret_cast<HWND>(lp)==gEdit && !gLoading){++gEditChangeSerial;Document& d=gDocuments[gActive];d.text=GetEditText();d.modified=true;RefreshTab(gActive);UpdateTitle();UpdateStatus();KillTimer(hwnd,kFormatTimer);SetTimer(hwnd,kFormatTimer,280,nullptr);Layout();InvalidateRect(gGutter,nullptr,TRUE);return 0;}
         if(id==ID_KEEP_INDENT){gKeepIndent=!gKeepIndent;CheckMenuItem(gOptionsMenu,ID_KEEP_INDENT,MF_BYCOMMAND | (gKeepIndent ? MF_CHECKED : MF_UNCHECKED));SetFocus(gEdit);return 0;}
         if(id==ID_WORD_WRAP){SetFocus(gEdit);SetWordWrap(!gWordWrap);return 0;}
         if(id>=ID_RECENT_FIRST&&id<ID_RECENT_FIRST+10){size_t i=id-ID_RECENT_FIRST;if(i<gRecent.size())OpenPath(gRecent[i]);return 0;}
         switch(id){case ID_FILE_NEW:NewDocument();break;case ID_FILE_OPEN:OpenFilesDialog();break;case ID_FILE_SAVE:SaveDocument(gActive,false);break;case ID_FILE_SAVE_AS:SaveDocument(gActive,true);break;case ID_FILE_CLOSE:CloseDocument(gActive);break;case ID_FILE_EXIT:SendMessageW(hwnd,WM_CLOSE,0,0);break;
-        case ID_RECENT_CLEAR:gRecent.clear();SaveRecent();RebuildRecentMenu();break;case ID_EDIT_UNDO:SendMessageW(gEdit,EM_UNDO,0,0);break;case ID_EDIT_REDO:SendMessageW(gEdit,EM_REDO,0,0);break;case ID_EDIT_CUT:SendMessageW(gEdit,WM_CUT,0,0);break;case ID_EDIT_COPY:SendMessageW(gEdit,WM_COPY,0,0);break;case ID_EDIT_PASTE:SendMessageW(gEdit,WM_PASTE,0,0);break;case ID_EDIT_SELECT_ALL:SendMessageW(gEdit,EM_SETSEL,0,-1);break;
+        case ID_RECENT_CLEAR:gRecent.clear();SaveRecent();RebuildRecentMenu();break;case ID_EDIT_UNDO:SendMessageW(gEdit,EM_UNDO,0,0);break;case ID_EDIT_REDO:SendMessageW(gEdit,EM_REDO,0,0);break;case ID_EDIT_CUT:SendMessageW(gEdit,WM_CUT,0,0);break;case ID_EDIT_COPY:SendMessageW(gEdit,WM_COPY,0,0);break;case ID_EDIT_PASTE:SendMessageW(gEdit,WM_PASTE,0,0);break;case ID_EDIT_DELETE:SendMessageW(gEdit,WM_CLEAR,0,0);break;case ID_EDIT_SELECT_ALL:SendMessageW(gEdit,EM_SETSEL,0,-1);break;
         case ID_EDIT_FIND:ShowFindBar(false);break;case ID_EDIT_REPLACE:ShowFindBar(true);break;case ID_EDIT_GOTO:ShowGoToLine();break;case ID_FIND_PREV:FindNext(false);break;case ID_FIND_NEXT:FindNext(true);break;case ID_REPLACE_ONE:ReplaceOne();break;case ID_REPLACE_ALL:ReplaceAll();break;case ID_FIND_CLOSE:HideFindBar();break;
         case ID_HELP_SHORTCUTS:MessageBoxW(hwnd,L"Keyboard shortcuts\n\nCtrl+N   New document\nCtrl+O   Open files\nCtrl+S   Save\nCtrl+Shift+S   Save As\nCtrl+W   Close tab\nCtrl+F   Find\nCtrl+H   Replace\nCtrl+G   Go to Line\nF1   This reference\n\nClick the + button to create a tab.\nDouble-click an unsaved tab to rename it.\nDrag tabs to reorder them.",L"Nexusflow Notepad — Keyboard Shortcuts",MB_ICONINFORMATION);break;
         case ID_HELP_ABOUT:MessageBoxW(hwnd,(wstring(kProduct)+L"\nVersion "+kVersion+L"\n\nA fast, distraction-free native Windows editor for plain text, notes, configuration, and source files. Includes tabs, search and replace, white text, encodings, recent files, and automatic workspace recovery.").c_str(),L"About Nexusflow Notepad",MB_ICONINFORMATION);break;}
@@ -1533,7 +1870,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     int w=x==CW_USEDEFAULT?geometry.right:geometry.right-geometry.left;
     int h=y==CW_USEDEFAULT?geometry.bottom:geometry.bottom-geometry.top;
     gMain=CreateWindowExW(WS_EX_ACCEPTFILES,kMainClass,kProduct,WS_OVERLAPPEDWINDOW,x,y,w,h,nullptr,nullptr,instance,nullptr);if(!gMain){if(gGdiPlusToken)Gdiplus::GdiplusShutdown(gGdiPlusToken);OleUninitialize();return 1;}
-    ShowWindow(gMain,maximized?SW_SHOWMAXIMIZED:show);UpdateWindow(gMain);
+    ShowWindow(gMain,maximized?SW_SHOWMAXIMIZED:show);
+    // ShowWindow establishes the final client width, including maximized restores.
+    // Populate the already-sized tab control before its first explicit paint.
+    RefreshAllTabs();SelectDocument(gActive);Layout();
+    InvalidateRect(gTabs,nullptr,FALSE);
+    UpdateWindow(gMain);
     ACCEL accelerators[]={{FVIRTKEY|FCONTROL,'N',ID_FILE_NEW},{FVIRTKEY|FCONTROL,'O',ID_FILE_OPEN},{FVIRTKEY|FCONTROL,'S',ID_FILE_SAVE},{FVIRTKEY|FCONTROL|FSHIFT,'S',ID_FILE_SAVE_AS},{FVIRTKEY|FCONTROL,'W',ID_FILE_CLOSE},{FVIRTKEY|FCONTROL,'F',ID_EDIT_FIND},{FVIRTKEY|FCONTROL,'H',ID_EDIT_REPLACE},{FVIRTKEY|FCONTROL,'G',ID_EDIT_GOTO},{FVIRTKEY,VK_F1,ID_HELP_SHORTCUTS}};
     HACCEL table=CreateAcceleratorTableW(accelerators,static_cast<int>(std::size(accelerators)));MSG msg{};while(GetMessageW(&msg,nullptr,0,0)>0){if(!TranslateAcceleratorW(gMain,table,&msg)){TranslateMessage(&msg);DispatchMessageW(&msg);}}DestroyAcceleratorTable(table);if(gGdiPlusToken)Gdiplus::GdiplusShutdown(gGdiPlusToken);OleUninitialize();return static_cast<int>(msg.wParam);
 }
