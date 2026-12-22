@@ -77,6 +77,154 @@ void ShiftKey(UINT key) {
     SetKeyboardState(keys);
 }
 
+void IndentKey(UINT key, bool shift = false) {
+    BYTE keys[256]{};
+    if (shift) keys[VK_SHIFT] = 0x80;
+    SetKeyboardState(keys);
+    SendMessageW(gEdit, WM_KEYDOWN, key, 1);
+    SendMessageW(gEdit, WM_CHAR, key, 1);
+    SendMessageW(gEdit, WM_KEYUP, key, 1);
+    ZeroMemory(keys, sizeof(keys));
+    SetKeyboardState(keys);
+}
+
+void CheckBlockIndentation() {
+    Check(gIndentSpaces == 4 && (GetMenuState(gIndentMenu, ID_INDENT_FIRST + 3, MF_BYCOMMAND) & MF_CHECKED),
+          "four spaces is the default indentation width");
+    for (bool wrap : {false, true}) {
+        SetWordWrap(wrap);
+        const wstring longLine(400, L'a');
+        const wstring original = longLine + L"\r  beta\r\rthird";
+        Load(L"indent.txt", longLine + L"\r\n  beta\r\n\r\nthird");
+        LONG end = static_cast<LONG>(original.find(L"third"));
+        Select(2, end);
+        IndentKey(VK_TAB);
+        const wstring indented = L"    " + longLine + L"\r      beta\r    \rthird";
+        Check(GetPositionAlignedEditText() == indented,
+              "Tab indents selected logical lines, including blank lines, once each");
+        Check(Selection().cpMin == 6 && Selection().cpMax == end + 12,
+              "indent preserves the selection and excludes the next line");
+        Check(SendMessageW(gEdit, EM_GETMODIFY, 0, 0) != 0, "indent marks the document modified");
+        SendMessageW(gMain, WM_TIMER, kFormatTimer, 0);
+        SendMessageW(gEdit, EM_UNDO, 0, 0);
+        Check(GetPositionAlignedEditText() == original, "one undo reverses the entire block indent");
+        SendMessageW(gEdit, EM_REDO, 0, 0);
+        Check(GetPositionAlignedEditText() == indented, "one redo restores the entire block indent");
+        Select(6, end + 12);
+        IndentKey(VK_TAB, true);
+        Check(GetPositionAlignedEditText() == original && Selection().cpMin == 2 && Selection().cpMax == end,
+              "Shift+Tab reverses indentation and keeps the same lines selected");
+    }
+
+    SendMessageW(gMain, WM_COMMAND, ID_INDENT_FIRST + 1, 0);
+    Check(gIndentSpaces == 2 && (GetMenuState(gIndentMenu, ID_INDENT_FIRST + 1, MF_BYCOMMAND) & MF_CHECKED) &&
+          !(GetMenuState(gIndentMenu, ID_INDENT_FIRST + 3, MF_BYCOMMAND) & MF_CHECKED),
+          "Options changes the indentation width and radio check");
+    Load(L"indent.txt", L"a\r\n b\r\n    c\r\n\td");
+    Select(0, -1);
+    IndentKey(VK_TAB, true);
+    Check(GetPositionAlignedEditText() == L"a\rb\r  c\r\td", "outdent removes up to the configured number of leading spaces only");
+    IndentKey(VK_TAB);
+    Check(GetPositionAlignedEditText() == L"  a\r  b\r    c\r  \td", "next Tab uses the configured width");
+    Load(L"indent.txt", L"alpha");
+    Select(0, 5);
+    IndentKey(VK_TAB, true);
+    Check(GetPositionAlignedEditText() == L"alpha" && !SendMessageW(gEdit, EM_GETMODIFY, 0, 0),
+          "outdent without leading spaces leaves the document unmodified");
+    Check(Selection().cpMin == 0 && Selection().cpMax == 5, "no-op outdent preserves selection");
+    SendMessageW(gMain, WM_COMMAND, ID_INDENT_FIRST + 3, 0);
+
+    Load(L"indent.txt", L"alpha\r\nbeta");
+    Select(9, 9);
+    for (int i = 0; i < 7; ++i) ShiftKey(VK_LEFT);
+    Check(Selection().cpMin == 2 && Selection().cpMax == 9, "create a backward block selection");
+    IndentKey(VK_TAB);
+    Check(Selection().cpMin == 6 && Selection().cpMax == 17, "indent keeps backward selection endpoints");
+    ShiftKey(VK_LEFT);
+    Check(Selection().cpMin == 5 && Selection().cpMax == 17, "indent preserves the backward selection anchor");
+    CheckWhite("block indentation leaves text white");
+
+    Load(L"indent.txt", L"alpha");
+    Select(5, 5);
+    IndentKey(VK_TAB);
+    Check(GetPositionAlignedEditText() == L"alpha\t", "Tab at a caret still inserts a tab character");
+}
+
+void CheckSpaceIndentation() {
+    SendMessageW(gMain, WM_COMMAND, ID_INDENT_FIRST + 7, 0);
+    for (bool wrap : {false, true}) {
+        SetWordWrap(wrap);
+        const wstring longLine(400, L'a');
+        const wstring original = longLine + L"\r beta\r\rthird";
+        Load(L"indent.txt", longLine + L"\r\n beta\r\n\r\nthird");
+        const LONG end = static_cast<LONG>(original.find(L"third"));
+        Select(2, end);
+        IndentKey(VK_SPACE);
+        const wstring indented = L" " + longLine + L"\r  beta\r \rthird";
+        Check(GetPositionAlignedEditText() == indented && gIndentSpaces == 8,
+              "Space indents each selected logical line by one space independently of Tab width");
+        Check(Selection().cpMin == 3 && Selection().cpMax == end + 3,
+              "Space preserves selection across wrapped and blank lines and excludes the following line");
+        IndentKey(VK_SPACE);
+        Check(GetPositionAlignedEditText() == L"  " + longLine + L"\r   beta\r  \rthird",
+              "repeated Space indents the same block again");
+        IndentKey(VK_SPACE, true);
+        Check(GetPositionAlignedEditText() == indented, "Shift+Space removes exactly one leading space per line");
+        IndentKey(VK_SPACE, true);
+        Check(GetPositionAlignedEditText() == original && Selection().cpMin == 2 && Selection().cpMax == end,
+              "repeated Shift+Space restores the original block and selection");
+        SendMessageW(gMain, WM_TIMER, kFormatTimer, 0);
+        SendMessageW(gEdit, EM_UNDO, 0, 0);
+        Check(GetPositionAlignedEditText() == indented, "one undo reverses an entire one-space outdent");
+        SendMessageW(gEdit, EM_REDO, 0, 0);
+        Check(GetPositionAlignedEditText() == original, "one redo restores an entire one-space outdent");
+    }
+
+    Load(L"indent.txt", L"a\r\n  b\r\n\tc");
+    Select(0, -1);
+    IndentKey(VK_SPACE, true);
+    Check(GetPositionAlignedEditText() == L"a\r b\r\tc", "Shift+Space preserves lines without a leading space");
+    Load(L"indent.txt", L" ");
+    Select(0, 1);
+    IndentKey(VK_SPACE, true);
+    Check(GetPositionAlignedEditText().empty(), "Shift+Space consumes its character even if the selection becomes empty");
+    Load(L"indent.txt", L"alpha");
+    Select(1, 4);
+    SendMessageW(gEdit, WM_CHAR, L' ', 1);
+    Check(GetPositionAlignedEditText() == L" alpha" && Selection().cpMin == 2 && Selection().cpMax == 5,
+          "character-only Space indents a partial-line selection");
+    Select(6, 6);
+    IndentKey(VK_SPACE);
+    IndentKey(VK_SPACE, true);
+    Check(GetPositionAlignedEditText() == L" alpha  ", "Space and Shift+Space insert ordinary spaces at a caret");
+    CheckWhite("one-space indentation leaves editor text white");
+    SendMessageW(gMain, WM_COMMAND, ID_INDENT_FIRST + 3, 0);
+}
+
+void CheckIndentSettings() {
+    wchar_t tempPath[MAX_PATH]{}, directory[MAX_PATH]{};
+    bool created = GetTempPathW(MAX_PATH, tempPath) &&
+                   GetTempFileNameW(tempPath, L"Nxf", 0, directory) &&
+                   DeleteFileW(directory) && CreateDirectoryW(directory, nullptr);
+    Check(created, "create isolated indentation settings directory");
+    if (!created) return;
+    gDataDir = directory;
+    LoadIndentWidth();
+    Check(gIndentSpaces == 4, "missing settings use the four-space default");
+    SendMessageW(gMain, WM_COMMAND, ID_INDENT_FIRST + 7, 0);
+    gIndentSpaces = 4;
+    LoadIndentWidth();
+    Check(gIndentSpaces == 8, "indentation width survives saving and reloading settings");
+    const wstring path = DataFile(L"settings.ini");
+    WritePrivateProfileStringW(L"Editor", L"IndentSpaces", L"0", path.c_str());
+    LoadIndentWidth();
+    Check(gIndentSpaces == 4, "invalid saved width falls back to four spaces");
+    DeleteFileW(path.c_str());
+    RemoveDirectoryW(directory);
+    gDataDir.clear();
+    SendMessageW(gMain, WM_COMMAND, ID_INDENT_FIRST + 3, 0);
+}
+
 LPARAM CharacterPoint(LONG character) {
     POINTL point{};
     SendMessageW(gEdit, EM_POSFROMCHAR, reinterpret_cast<WPARAM>(&point), character);
@@ -450,6 +598,9 @@ int wmain() {
     Check(backgroundsMatch, "independent formatting ranges highlight only the current row");
 
     CheckSelectionContinuity();
+    CheckBlockIndentation();
+    CheckSpaceIndentation();
+    CheckIndentSettings();
     CheckRichTextPaste();
 
     DestroyWindow(gMain);

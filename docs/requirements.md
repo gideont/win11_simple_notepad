@@ -26,6 +26,9 @@
 - **REQ-022:** The editor shall use a monospaced font suitable for text and source-code editing.
 - **REQ-023:** The Options menu shall provide a checkable `Word wrap` item that is checked by default. Changing it shall reflow the editor immediately: when checked, long logical lines wrap to the editor width; when unchecked, each logical line remains on one visual row and horizontal scrolling is available.
 - **REQ-024:** A tab character shall align to four character spaces.
+- **REQ-024A:** With text selected, Tab shall add leading spaces to each selected logical line and Shift+Tab shall remove up to the same number of leading spaces. The selection shall remain active for repeated indentation, and a selection ending at the beginning of the next line shall leave that line unchanged. Each block indentation shall be a single undoable operation.
+- **REQ-024B:** `Options > Spaces per Tab` shall allow selection of a block indentation width from 1 to 16 spaces, defaulting to 4 and remembered across launches.
+- **REQ-024C:** With text selected, Space shall add one leading space per selected logical line and Shift+Space shall remove one leading space where present, independently of the configured Tab width. The selection, line boundaries, and undo behavior shall follow REQ-024A.
 - **REQ-025:** The editor shall show newline-delimited logical line numbers in a dedicated gutter. With word wrapping enabled, only the first visual row of each logical line shall be numbered and wrapped continuation rows shall remain blank; with wrapping disabled, the gutter shall show consecutive numbers without wrapped-row gaps.
 - **REQ-026:** The line-number gutter shall reserve space for at least three digits and shall expand for longer documents.
 - **REQ-027:** The editor shall visually highlight the line containing the cursor.
@@ -138,10 +141,10 @@
 
 ## Menus and help
 
-- **REQ-140:** The menu bar shall contain File, Edit, Options, and Help menus. Options shall contain Word wrap and Keep indent on Enter; these controls shall not appear in the tab bar.
+- **REQ-140:** The menu bar shall contain File, Edit, Options, and Help menus. Options shall contain Word wrap, Keep indent on Enter, and Spaces per Tab; these controls shall not appear in the tab bar.
 - **REQ-141:** The File menu shall provide New, Open, Save, Save As, Open Recent, Close Tab, and Exit actions.
 - **REQ-142:** The Edit menu shall provide Find, Replace, and Go to Line actions.
 - **REQ-143:** The Help menu shall provide Keyboard Shortcuts and About actions.
 - **REQ-144:** Pressing `F1` shall open a keyboard-shortcut reference.
-- **REQ-145:** The shortcut reference shall list the shortcuts for New, Open, Save, Save As, Close Tab, Find, Replace, and Go to Line, and shall explain how to create and rename tabs with the mouse.
+- **REQ-145:** The shortcut reference shall list the shortcuts for New, Open, Save, Save As, Close Tab, Find, Replace, Go to Line, and block indentation and outdent, and shall explain how to create and rename tabs with the mouse.
 - **REQ-146:** The About dialog shall show the product name, current version, and a concise description of the application's purpose and principal capabilities.

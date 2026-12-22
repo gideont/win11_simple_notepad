@@ -38,6 +38,8 @@ constexpr int kStatusHeight = 20;
 constexpr UINT_PTR kFormatTimer = 1;
 constexpr COLORREF kEditorTextColor = RGB(220, 220, 220);
 constexpr UINT_PTR kNoticeTimer = 2;
+constexpr int kDefaultIndentSpaces = 4;
+constexpr int kMaxIndentSpaces = 16;
 
 enum CommandId {
     ID_FILE_NEW = 100, ID_FILE_OPEN, ID_FILE_SAVE, ID_FILE_SAVE_AS,
@@ -48,7 +50,8 @@ enum CommandId {
     ID_HELP_SHORTCUTS = 300, ID_HELP_ABOUT,
     ID_FIND_TEXT = 400, ID_REPLACE_TEXT, ID_FIND_PREV, ID_FIND_NEXT,
     ID_REPLACE_ONE, ID_REPLACE_ALL, ID_FIND_CLOSE, ID_KEEP_INDENT,
-    ID_WORD_WRAP, ID_EDIT_DELETE
+    ID_WORD_WRAP, ID_EDIT_DELETE, ID_INDENT_FIRST = 600,
+    ID_INDENT_LAST = ID_INDENT_FIRST + kMaxIndentSpaces - 1
 };
 
 enum class Encoding : uint32_t { Utf8, Utf8Bom, Windows1252 };
@@ -71,6 +74,7 @@ HWND gStatus = nullptr, gFindBar = nullptr, gFindText = nullptr;
 HWND gTabScroller = nullptr, gTabTooltips = nullptr;
 HWND gReplaceText = nullptr, gRename = nullptr;
 HMENU gRecentMenu = nullptr, gHelpMenu = nullptr, gOptionsMenu = nullptr;
+HMENU gIndentMenu = nullptr;
 HFONT gUiFont = nullptr, gEditorFont = nullptr, gStatusFont = nullptr;
 HBRUSH gDarkBrush = nullptr, gFindBrush = nullptr;
 HICON gAppIcon = nullptr, gSmallIcon = nullptr;
@@ -81,9 +85,11 @@ vector<wstring> gRecent;
 int gActive = -1;
 bool gLoading = false, gFindReplaceMode = false;
 bool gWordWrap = true, gKeepIndent = false;
+int gIndentSpaces = kDefaultIndentSpaces;
 bool gExiting = false;
 bool gMouseSelecting = false;
 bool gSuppressReturnChar = false;
+WPARAM gSuppressedIndentChar = 0;
 bool gNewTabPressed = false;
 bool gNewTabHover = false;
 int gScrollHover = -1, gScrollPressed = -1;
@@ -460,6 +466,23 @@ void EnsureDataDirectory() {
     CreateDirectoryW(gDataDir.c_str(), nullptr);
 }
 
+void LoadIndentWidth() {
+    UINT spaces = GetPrivateProfileIntW(L"Editor", L"IndentSpaces", kDefaultIndentSpaces,
+                                        DataFile(L"settings.ini").c_str());
+    gIndentSpaces = spaces >= 1 && spaces <= kMaxIndentSpaces
+        ? static_cast<int>(spaces) : kDefaultIndentSpaces;
+}
+
+void SetIndentWidth(int spaces) {
+    gIndentSpaces = spaces;
+    CheckMenuRadioItem(gIndentMenu, ID_INDENT_FIRST, ID_INDENT_LAST,
+                       ID_INDENT_FIRST + spaces - 1, MF_BYCOMMAND);
+    if (!gDataDir.empty() &&
+        !WritePrivateProfileStringW(L"Editor", L"IndentSpaces", std::to_wstring(spaces).c_str(),
+                                    DataFile(L"settings.ini").c_str()))
+        Notice(L"Could not save indentation setting");
+}
+
 void SaveRecent() {
     wstring joined;
     for (const auto& path : gRecent) joined += path + L"\r\n";
@@ -672,6 +695,17 @@ void FormatRange(ITextDocument* document, LONG begin, LONG end, bool currentLine
     range->Release();
 }
 
+ITextDocument* GetTextDocument() {
+    IUnknown* richEdit = nullptr;
+    ITextDocument* textDocument = nullptr;
+    SendMessageW(gEdit, EM_GETOLEINTERFACE, 0, reinterpret_cast<LPARAM>(&richEdit));
+    if (richEdit) {
+        richEdit->QueryInterface(kTextDocumentIid, reinterpret_cast<void**>(&textDocument));
+        richEdit->Release();
+    }
+    return textDocument;
+}
+
 void ApplyEditorFormatting() {
     if (!gEdit || gActive < 0 || gLoading || gMouseSelecting || GetCapture() == gEdit) return;
     // Formatting ranges use RichEdit offsets, so CR must not expand to CRLF.
@@ -681,13 +715,7 @@ void ApplyEditorFormatting() {
     SendMessageW(gEdit, EM_GETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&scrollPosition));
     BOOL modified = static_cast<BOOL>(SendMessageW(gEdit, EM_GETMODIFY, 0, 0));
     LRESULT eventMask = SendMessageW(gEdit, EM_GETEVENTMASK, 0, 0);
-    IUnknown* richEdit = nullptr;
-    ITextDocument* textDocument = nullptr;
-    SendMessageW(gEdit, EM_GETOLEINTERFACE, 0, reinterpret_cast<LPARAM>(&richEdit));
-    if (richEdit) {
-        richEdit->QueryInterface(kTextDocumentIid, reinterpret_cast<void**>(&textDocument));
-        richEdit->Release();
-    }
+    ITextDocument* textDocument = GetTextDocument();
     if (!textDocument) return;
     LONG undoState = 0;
     textDocument->Undo(tomSuspend, &undoState);
@@ -882,6 +910,76 @@ bool HandleReturn() {
     return ContinueList() || InsertIndentedLine();
 }
 
+bool IndentSelection(int spaces, bool outdent) {
+    CHARRANGE selection{};
+    SendMessageW(gEdit, EM_EXGETSEL, 0, reinterpret_cast<LPARAM>(&selection));
+    if (selection.cpMin == selection.cpMax) return false;
+
+    const wstring text = GetPositionAlignedEditText();
+    const vector<LONG> starts = LogicalLineStarts(text);
+    const int first = LogicalLineFromPosition(starts, selection.cpMin);
+    // A selection ending at the start of a line does not include that line.
+    const int last = LogicalLineFromPosition(starts, selection.cpMax - 1);
+    const LONG begin = starts[first];
+    const LONG end = last + 1 < static_cast<int>(starts.size())
+        ? starts[last + 1] : static_cast<LONG>(text.size());
+    wstring replacement;
+    LONG startChange = 0, endChange = 0;
+    for (int line = first; line <= last; ++line) {
+        const LONG lineStart = starts[line];
+        const LONG lineEnd = line == last ? end : starts[line + 1];
+        LONG removed = 0;
+        if (outdent) {
+            while (removed < spaces && lineStart + removed < lineEnd &&
+                   text[lineStart + removed] == L' ') ++removed;
+        } else {
+            replacement.append(spaces, L' ');
+        }
+        replacement.append(text, lineStart + removed, lineEnd - lineStart - removed);
+        if (line == first) {
+            startChange = outdent ? -std::min(removed, selection.cpMin - begin)
+                                  : (selection.cpMin == begin ? 0 : spaces);
+        }
+        endChange += outdent ? -std::min(removed, selection.cpMax - lineStart) : spaces;
+    }
+    if (text.compare(begin, end - begin, replacement) == 0) return true;
+
+    // Keep the same active end when the user selected from bottom to top.
+    ITextSelection* textSelection = nullptr;
+    ITextDocument* document = GetTextDocument();
+    if (document) {
+        document->GetSelection(&textSelection);
+        document->Release();
+    }
+    LONG flags = 0;
+    if (textSelection) textSelection->GetFlags(&flags);
+
+    // One replacement makes the entire block a single undoable edit. Use
+    // raw paragraph marks throughout so wrapped rows and CRLF offsets agree.
+    POINT scroll{};
+    SendMessageW(gEdit, EM_GETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&scroll));
+    SendMessageW(gEdit, EM_STOPGROUPTYPING, 0, 0);
+    CHARRANGE block{begin, end};
+    SendMessageW(gEdit, EM_EXSETSEL, 0, reinterpret_cast<LPARAM>(&block));
+    SendMessageW(gEdit, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(replacement.c_str()));
+    SendMessageW(gEdit, EM_STOPGROUPTYPING, 0, 0);
+    selection.cpMin += startChange;
+    selection.cpMax += endChange;
+    SendMessageW(gEdit, EM_EXSETSEL, 0, reinterpret_cast<LPARAM>(&selection));
+    if (textSelection) {
+        const bool startActive = (flags & tomSelStartActive) != 0;
+        LONG currentFlags = 0;
+        if (SUCCEEDED(textSelection->GetFlags(&currentFlags)))
+            textSelection->SetFlags((currentFlags & ~tomSelStartActive) |
+                                    (startActive ? tomSelStartActive : 0));
+        textSelection->Release();
+    }
+    SendMessageW(gEdit, EM_SETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&scroll));
+    UpdateStatus();
+    InvalidateRect(gGutter, nullptr, FALSE);
+    return true;
+}
+
 LRESULT CALLBACK EditSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
                               UINT_PTR, DWORD_PTR) {
     if (msg == WM_CONTEXTMENU) {
@@ -922,6 +1020,22 @@ LRESULT CALLBACK EditSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
         gMouseSelecting = true;
         KillTimer(gMain, kFormatTimer);
     }
+    if (msg == WM_KEYDOWN) gSuppressedIndentChar = 0;
+    if ((msg == WM_KEYDOWN || msg == WM_CHAR) && (wParam == VK_TAB || wParam == VK_SPACE)) {
+        // TranslateMessage produces a character after key-down. Apply the
+        // indent once, including when an input path sends only WM_CHAR.
+        if (msg == WM_CHAR && gSuppressedIndentChar == wParam) {
+            gSuppressedIndentChar = 0;
+            return 0;
+        }
+        if (!(GetKeyState(VK_CONTROL) & 0x8000) && !(GetKeyState(VK_MENU) & 0x8000) &&
+            IndentSelection(wParam == VK_TAB ? gIndentSpaces : 1,
+                            (GetKeyState(VK_SHIFT) & 0x8000) != 0)) {
+            if (msg == WM_KEYDOWN) gSuppressedIndentChar = wParam;
+            return 0;
+        }
+    }
+    if (msg == WM_KEYUP && wParam == gSuppressedIndentChar) gSuppressedIndentChar = 0;
     if (msg == WM_KEYDOWN) {
         if (wParam == VK_ESCAPE && IsWindowVisible(gFindBar)) { HideFindBar(); return 0; }
         if (wParam == VK_RETURN && !(GetKeyState(VK_SHIFT) & 0x8000) && HandleReturn()) {
@@ -1687,6 +1801,14 @@ void CreateMenus() {
     AppendMenuW(edit,MF_SEPARATOR,0,nullptr); AppendMenuW(edit,MF_STRING,ID_EDIT_FIND,L"&Find\tCtrl+F"); AppendMenuW(edit,MF_STRING,ID_EDIT_REPLACE,L"&Replace\tCtrl+H"); AppendMenuW(edit,MF_STRING,ID_EDIT_GOTO,L"&Go to Line...\tCtrl+G");
     AppendMenuW(gOptionsMenu,MF_STRING | (gWordWrap ? MF_CHECKED : MF_UNCHECKED),ID_WORD_WRAP,L"&Word wrap");
     AppendMenuW(gOptionsMenu,MF_STRING | (gKeepIndent ? MF_CHECKED : MF_UNCHECKED),ID_KEEP_INDENT,L"&Keep indent on Enter");
+    gIndentMenu = CreatePopupMenu();
+    for (int spaces = 1; spaces <= kMaxIndentSpaces; ++spaces) {
+        wstring label = std::to_wstring(spaces) + (spaces == 1 ? L" space" : L" spaces");
+        AppendMenuW(gIndentMenu, MF_STRING, ID_INDENT_FIRST + spaces - 1, label.c_str());
+    }
+    CheckMenuRadioItem(gIndentMenu, ID_INDENT_FIRST, ID_INDENT_LAST,
+                       ID_INDENT_FIRST + gIndentSpaces - 1, MF_BYCOMMAND);
+    AppendMenuW(gOptionsMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(gIndentMenu), L"&Spaces per Tab");
     AppendMenuW(gHelpMenu,MF_STRING,ID_HELP_SHORTCUTS,L"&Keyboard Shortcuts\tF1");
     AppendMenuW(gHelpMenu,MF_SEPARATOR,0,nullptr);
     AppendMenuW(gHelpMenu,MF_STRING,ID_HELP_ABOUT,L"&About");
@@ -1831,11 +1953,12 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if(HIWORD(wp)==EN_CHANGE && reinterpret_cast<HWND>(lp)==gEdit && !gLoading){++gEditChangeSerial;Document& d=gDocuments[gActive];d.text=GetEditText();d.modified=true;RefreshTab(gActive);UpdateTitle();UpdateStatus();KillTimer(hwnd,kFormatTimer);SetTimer(hwnd,kFormatTimer,280,nullptr);Layout();InvalidateRect(gGutter,nullptr,TRUE);return 0;}
         if(id==ID_KEEP_INDENT){gKeepIndent=!gKeepIndent;CheckMenuItem(gOptionsMenu,ID_KEEP_INDENT,MF_BYCOMMAND | (gKeepIndent ? MF_CHECKED : MF_UNCHECKED));SetFocus(gEdit);return 0;}
         if(id==ID_WORD_WRAP){SetFocus(gEdit);SetWordWrap(!gWordWrap);return 0;}
+        if(id>=ID_INDENT_FIRST&&id<=ID_INDENT_LAST){SetIndentWidth(id-ID_INDENT_FIRST+1);SetFocus(gEdit);return 0;}
         if(id>=ID_RECENT_FIRST&&id<ID_RECENT_FIRST+10){size_t i=id-ID_RECENT_FIRST;if(i<gRecent.size())OpenPath(gRecent[i]);return 0;}
         switch(id){case ID_FILE_NEW:NewDocument();break;case ID_FILE_OPEN:OpenFilesDialog();break;case ID_FILE_SAVE:SaveDocument(gActive,false);break;case ID_FILE_SAVE_AS:SaveDocument(gActive,true);break;case ID_FILE_CLOSE:CloseDocument(gActive);break;case ID_FILE_EXIT:SendMessageW(hwnd,WM_CLOSE,0,0);break;
         case ID_RECENT_CLEAR:gRecent.clear();SaveRecent();RebuildRecentMenu();break;case ID_EDIT_UNDO:SendMessageW(gEdit,EM_UNDO,0,0);break;case ID_EDIT_REDO:SendMessageW(gEdit,EM_REDO,0,0);break;case ID_EDIT_CUT:SendMessageW(gEdit,WM_CUT,0,0);break;case ID_EDIT_COPY:SendMessageW(gEdit,WM_COPY,0,0);break;case ID_EDIT_PASTE:SendMessageW(gEdit,WM_PASTE,0,0);break;case ID_EDIT_DELETE:SendMessageW(gEdit,WM_CLEAR,0,0);break;case ID_EDIT_SELECT_ALL:SendMessageW(gEdit,EM_SETSEL,0,-1);break;
         case ID_EDIT_FIND:ShowFindBar(false);break;case ID_EDIT_REPLACE:ShowFindBar(true);break;case ID_EDIT_GOTO:ShowGoToLine();break;case ID_FIND_PREV:FindNext(false);break;case ID_FIND_NEXT:FindNext(true);break;case ID_REPLACE_ONE:ReplaceOne();break;case ID_REPLACE_ALL:ReplaceAll();break;case ID_FIND_CLOSE:HideFindBar();break;
-        case ID_HELP_SHORTCUTS:MessageBoxW(hwnd,L"Keyboard shortcuts\n\nCtrl+N   New document\nCtrl+O   Open files\nCtrl+S   Save\nCtrl+Shift+S   Save As\nCtrl+W   Close tab\nCtrl+F   Find\nCtrl+H   Replace\nCtrl+G   Go to Line\nF1   This reference\n\nClick the + button to create a tab.\nDouble-click an unsaved tab to rename it.\nDrag tabs to reorder them.",L"Nexusflow Notepad — Keyboard Shortcuts",MB_ICONINFORMATION);break;
+        case ID_HELP_SHORTCUTS:MessageBoxW(hwnd,L"Keyboard shortcuts\n\nCtrl+N   New document\nCtrl+O   Open files\nCtrl+S   Save\nCtrl+Shift+S   Save As\nCtrl+W   Close tab\nCtrl+F   Find\nCtrl+H   Replace\nCtrl+G   Go to Line\nTab   Indent selected lines\nShift+Tab   Outdent selected lines\nSpace   Indent selected lines by one space\nShift+Space   Outdent selected lines by one space\nF1   This reference\n\nClick the + button to create a tab.\nDouble-click an unsaved tab to rename it.\nDrag tabs to reorder them.",L"Nexusflow Notepad — Keyboard Shortcuts",MB_ICONINFORMATION);break;
         case ID_HELP_ABOUT:MessageBoxW(hwnd,(wstring(kProduct)+L"\nVersion "+kVersion+L"\n\nA fast, distraction-free native Windows editor for plain text, notes, configuration, and source files. Includes tabs, search and replace, white text, encodings, recent files, and automatic workspace recovery.").c_str(),L"About Nexusflow Notepad",MB_ICONINFORMATION);break;}
         return 0;}
     case WM_INITMENUPOPUP: if(reinterpret_cast<HMENU>(wp)==gRecentMenu)RebuildRecentMenu();return 0;
@@ -1857,7 +1980,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     Gdiplus::GdiplusStartupInput gdiPlusInput;
     Gdiplus::GdiplusStartup(&gGdiPlusToken,&gdiPlusInput,nullptr);
     LoadLibraryW(L"Msftedit.dll");INITCOMMONCONTROLSEX controls{sizeof(controls),ICC_TAB_CLASSES|ICC_BAR_CLASSES};InitCommonControlsEx(&controls);
-    EnsureDataDirectory();LoadRecent();RECT geometry{CW_USEDEFAULT,CW_USEDEFAULT,CW_USEDEFAULT,CW_USEDEFAULT};bool maximized=false;
+    EnsureDataDirectory();LoadRecent();LoadIndentWidth();RECT geometry{CW_USEDEFAULT,CW_USEDEFAULT,CW_USEDEFAULT,CW_USEDEFAULT};bool maximized=false;
     if(!LoadWorkspace(geometry,maximized)){gDocuments.emplace_back();gActive=0;geometry={CW_USEDEFAULT,CW_USEDEFAULT,1000,700};}
     gAppIcon=reinterpret_cast<HICON>(LoadImageW(instance,MAKEINTRESOURCEW(1),IMAGE_ICON,32,32,LR_DEFAULTCOLOR));
     if(!gAppIcon)gAppIcon=CreateProductIcon();

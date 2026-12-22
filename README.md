@@ -17,6 +17,7 @@ separate language runtime.
 - Logical line numbers that remain correct when text wraps
 - Word wrapping enabled by default, toggled from the Options menu
 - Optional indentation preservation after Enter, toggled from the Options menu
+- Block indentation and outdent with Tab, Shift+Tab, Space, and Shift+Space, with configurable spaces per Tab
 - Automatic continuation of `-`, `*`, `+`, and numbered lists
 - Find, replace, replace all, and Go to Line
 - Undo, redo, cut, copy, paste, delete, and select all, including an editor right-click menu
@@ -81,6 +82,17 @@ Line accepts a logical line number in the active document.
 default. Supported list markers continue automatically even when indentation
 preservation is disabled.
 
+Select a block of text and press `Tab` to add leading spaces to each selected
+logical line, or `Shift+Tab` to remove up to that many leading spaces. Press
+`Space` to add exactly one leading space per line, or `Shift+Space` to remove
+one leading space wherever present. The selection stays active so you can
+repeat the shortcuts. A selection ending
+at the start of the next line leaves that line alone. Each operation can be
+undone in one step.
+
+`Options > Spaces per Tab` sets the block indentation width from 1 to 16
+spaces, with 4 by default. The selected width is remembered across launches.
+
 ## Run
 
 After building, copy or launch `Nexusflow Notepad.exe` on Windows. The version is
@@ -136,13 +148,17 @@ executable with a new version.
 | `Ctrl+X` / `Ctrl+C` / `Ctrl+V` | Cut / copy / paste |
 | `Ctrl+A` | Select all |
 | `Delete` | Delete selected text |
+| `Tab` | Indent selected lines by the configured number of spaces |
+| `Shift+Tab` | Remove up to the configured number of leading spaces from selected lines |
+| `Space` | Add one leading space to each selected line |
+| `Shift+Space` | Remove one leading space from each selected line where present |
 | `Shift+Enter` | Insert a line without continuing a list marker |
 | `Alt+F4` | Exit the application |
 | `F1` | Keyboard shortcut reference |
 
 ## Application data
 
-Nexusflow Notepad stores recent-file information and workspace recovery data in:
+Nexusflow Notepad stores recent-file information, the indentation width, and workspace recovery data in:
 
 ```text
 %LOCALAPPDATA%\Nexusflow Notepad\
@@ -182,7 +198,8 @@ Build the native regression test with `make test-build`, then run
 `tests/highlighting_test.exe` on Windows (or `./tests/highlighting_test.exe` from
 WSL with Windows interoperability enabled). It checks editor text color across
 file types, typing, tab changes, wrapping, selection, rich-text paste, and
-undo/redo. It also checks copy/cut/paste status feedback, right-click selection,
+undo/redo, and configurable block indentation with wrapping enabled and disabled.
+It also checks copy/cut/paste status feedback, right-click selection,
 restored-tab visibility, and resizing. Selection checks include repeated
 Shift+Up/Down across scrolling and upward Shift+click with wrapping on and off.
 The test creates a private Windows window station, desktop, and clipboard, so
